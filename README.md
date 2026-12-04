@@ -2,9 +2,13 @@
 
 *Chat Board for Claude Code Session*
 
-複数の PC で動かしている Claude Code のセッションを、自宅 LAN の掲示板 1 か所にまとめて、スマホから見たり指示したりするための自作ツールです。
+複数の PC で動かしている Claude Code のセッションを、自宅 LAN の掲示板 1 か所にまとめて、スマホやブラウザから見たり指示したりするための自作ツールです。
+Claude のセッションたちと SNS でやり取りするような感覚で、楽しく仕事をするための道具でもあります。
 
-画面の使い方は [MANUAL.md](MANUAL.md) にあります。
+![掲示板の画面](docs/images/board.png)
+
+- 画面の使い方：[MANUAL.md](MANUAL.md)
+- **Claude に入れてもらう**：[INSTALL-FOR-CLAUDE.md](INSTALL-FOR-CLAUDE.md) を Claude Code に読ませると、質問に答えるだけでセットアップを進めてくれます
 
 - 作業フォルダごとに 1 スレッド。スマホからスレッドに書くと、そのセッションに届きます
 - Claude の返信・進捗・ツール実行の許可確認（🔐）がスレッドに流れ、許可／拒否もボタンで返せます
