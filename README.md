@@ -24,14 +24,16 @@
 ## 動く環境
 
 - Windows 10 / 11（スクリプトは PowerShell 前提。サーバー自体は Bun が動けば OS を問いません）
-- [Bun](https://bun.sh)
-- Claude Code（CLI）
+- [Bun](https://bun.sh)（既定の場所 `%USERPROFILE%\.bun\bin` に入れる。`server-loop.cmd` はそこを見ます）
+- Claude Code（CLI）：各 PC に入れてログインし、`claude` コマンドが使える状態にしておく
 
 ## 1. 掲示板サーバーを立てる（1 台だけ）
 
+このリポジトリを `C:\session-board` に置きます（`git clone https://github.com/uniunimonimoni-ai/Session-Board.git C:\session-board`、または ZIP をダウンロードして展開）。別の場所でもかまいません。以下は `C:\session-board` として書きます。
+
 ```powershell
 powershell -c "irm bun.sh/install.ps1 | iex"   # Bun が無ければ
-cd C:\session-board                              # このフォルダを置いた場所
+cd C:\session-board
 bun install
 copy config.example.json config.json
 ```
@@ -59,7 +61,10 @@ copy config.example.json config.json
 | `url` | 各 PC から見た掲示板のアドレス（このサーバーの LAN の IP） |
 | `bind` | 待ち受けるアドレス。このサーバーの PC からだけ使うなら `127.0.0.1` |
 | `userToken` | 画面用。全スレッドの読み書きと設定ができる |
-| `machines` | 掲示板につなぐ PC ごとの token。`group` を付けると、違うグループの PC 同士は伝言できなくなる（部屋だけでつながる） |
+| `machines` | 掲示板につなぐ PC ごとの token。名前（`PC1` など）は、その PC のスレッド名の頭に付く呼び名。`group` を付けると、違うグループの PC 同士は伝言できなくなる（部屋だけでつながる） |
+| `machine` | このサーバーの PC 自身の呼び名（`machines` の中の 1 つ）。この PC でも `cb` を使うときに、その token が使われる |
+| `hosts` | 空のままでよい（古い版からの移行用） |
+| `token`・`legacyToken` | 空のままでよい（古い版からの移行用。`legacyToken` を空にすると古い共有 token は使えない） |
 | `title` | 画面に出る名前 |
 | `backupDir` | 書くと 1 日 1 回 `data` を zip にしてここに置く（別のディスクがおすすめ。zip には token も入ります） |
 
@@ -70,7 +75,7 @@ bun server.ts
 bun once.ts        # 画面にログインする 1 回だけのリンクを出す（スマホでも開ける）
 ```
 
-ほかの PC やスマホから開くには、ファイアウォールで 8787 番を LAN（または VPN）のアドレス帯にだけ開けます。
+ほかの PC やスマホから開くには、ファイアウォールで 8787 番を LAN（または VPN）のアドレス帯にだけ開けます（**管理者の PowerShell** で実行。アドレス帯は自分の LAN に合わせる）。
 
 ```powershell
 New-NetFirewallRule -DisplayName "session-board" -Direction Inbound -Protocol TCP -LocalPort 8787 -Action Allow -RemoteAddress 192.168.1.0/24
@@ -85,6 +90,16 @@ $t = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
 $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName 'session-board' -Action $a -Trigger $t -Settings $s
 ```
+
+止めるとき（更新で `server.ts` を入れ替えるときなど）は、タスクを止めてから、残った `bun server.ts` を止めます。
+
+```powershell
+Stop-ScheduledTask -TaskName 'session-board'
+Get-CimInstance Win32_Process -Filter "Name='bun.exe'" | Where-Object CommandLine -match 'server\.ts' | ForEach-Object { Stop-Process -Id $_.ProcessId }
+Start-ScheduledTask -TaskName 'session-board'   # また動かすとき
+```
+
+`server.ts` だけを入れ替えたときは、`bun server.ts` を止めるだけで、見張り役が 5 秒後に新しいものを起動します。
 
 ## 2. 各 PC をつなぐ
 
@@ -104,13 +119,13 @@ mkdir $env:USERPROFILE\.claude-board -Force
 curl.exe -o $env:USERPROFILE\.claude-board\config.json "<出てきたリンク>"
 ```
 
-`dist\` の 3 つのファイルをつなぐ PC にコピーして、セットアップします。
+`dist\` の 3 つのファイルをつなぐ PC にコピーして、セットアップします。`-Name` は `bun once.ts --machine` で指定した名前と同じにします。上のリンクで `config.json` を取ってあれば、`-Url` は省略できます（取っていなければ `-Url` が要り、token を伏せ字で聞かれます）。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File setup.ps1 -Name LAB -Url http://192.168.1.10:8787
+powershell -ExecutionPolicy Bypass -File setup.ps1 -Name LAB
 ```
 
-これで、Claude Code への MCP の登録、hooks（応答の終了 ✅・確認待ち 🔔 の自動投稿）、起動用の `cb` コマンドが入ります（元の `settings.json` はバックアップを残します）。
+これで、Claude Code への MCP の登録、hooks（応答の終了 ✅・確認待ち 🔔 の自動投稿）、起動用の `cb` コマンドが入ります（元の `settings.json` はバックアップを残します）。`cb` が見つからないと言われたら、ターミナルを開き直してください。
 
 ## 3. 使う
 
@@ -127,7 +142,25 @@ cb @docs          # 同じフォルダで別のセッション（スレッドが
 - **掲示板 → セッション**：スレッドに書くと、そのセッションに届きます（接続前の書き込みは届けません）
 - **許可**：🔐 の投稿の「許可／拒否」で答えられます（ターミナルと先に答えた方が使われます）
 - **Claude が使うツール**：`reply`（`ask: true` で 🙋 待ちに出る）、`post_status`、`send_file`、`todo_list` / `todo_add` / `todo_note` / `todo_done`、`list_machine_sessions` / `send_machine_message`
-- **コマンド**：`/名前` で、その PC に登録したスクリプトだけを動かせます（`commands.example.json` をまねて `%USERPROFILE%\.claude-board\commands.json` を作り、`claude-board.js runner` を常駐させる）
+- **コマンド**：`/名前` で、その PC に登録したスクリプトだけを動かせます（下の「コマンドの実行係」）
+
+### コマンドの実行係（使うときだけ）
+
+`commands.example.json` をまねて `%USERPROFILE%\.claude-board\commands.json` を作り、実行係を動かします。掲示板から届くのはコマンド名だけで、ここに書いたものしか実行しません。
+
+```powershell
+& "$env:USERPROFILE\.claude-board\bun.exe" "$env:USERPROFILE\.claude-board\claude-board.js" runner   # 試しに動かす（Ctrl+C で止める）
+```
+
+常駐させるなら、ログオン時のタスクにします（画面を出すスクリプトも動くように、サービスではなくそのユーザーで動かします）。ログは `%USERPROFILE%\.claude-board\runner.log` に残ります。
+
+```powershell
+$d = "$env:USERPROFILE\.claude-board"
+$a = New-ScheduledTaskAction -Execute 'C:\Windows\System32\conhost.exe' -Argument "--headless `"$d\bun.exe`" `"$d\claude-board.js`" runner" -WorkingDirectory $d
+$t = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName 'session-board-runner' -Action $a -Trigger $t -Settings $s
+```
 
 ### 更新
 

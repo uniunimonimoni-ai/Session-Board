@@ -1,21 +1,25 @@
 ﻿# claude-board をこのマシンに入れる（各マシンで 1 回）
 #   powershell -ExecutionPolicy Bypass -File setup.ps1 -Name PC1 -Url http://<掲示板の PC の IP>:8787
+#   （1 回だけのリンクで config.json を取ってあれば -Url は省略できる）
 # token は伏せ字で聞き、%USERPROFILE%\.claude-board\config.json にだけ書く（作業場には置かない）
 param(
   [Parameter(Mandatory = $true)][string]$Name,
-  [Parameter(Mandatory = $true)][string]$Url
+  [string]$Url   # 1 回だけのリンクで config.json を取ってあれば省略できる（その url を使う）
 )
 $ErrorActionPreference = 'Stop'
 $bun = Join-Path $PSScriptRoot 'bun.exe'
 $js = Join-Path $PSScriptRoot 'claude-board.js'
 foreach ($f in $bun, $js) { if (-not (Test-Path $f)) { throw "見つかりません: $f" } }
 $cfg = Join-Path $env:USERPROFILE '.claude-board\config.json'
+if (-not $Url -and -not (Test-Path $cfg)) { throw '-Url を付けてください（例: -Url http://192.168.1.10:8787）' }
 if (-not (Test-Path $cfg)) {
   $s = Read-Host '掲示板の token（掲示板の PC の config.json の token）' -AsSecureString
   $env:CLAUDE_BOARD_TOKEN = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))
 }
 try {
-  & $bun $js setup --name $Name --url $Url
+  $a = @('setup', '--name', $Name)
+  if ($Url) { $a += @('--url', $Url) }
+  & $bun $js @a
   if ($LASTEXITCODE -ne 0) { throw "setup が失敗しました ($LASTEXITCODE)" }
 } finally {
   Remove-Item Env:CLAUDE_BOARD_TOKEN -ErrorAction SilentlyContinue
@@ -43,3 +47,4 @@ foreach ($scope in 'User', 'Machine') {
 
 Write-Host ''
 Write-Host '次に、作業フォルダで「cb」と打って起動してください（初回の警告画面では I am using this for local development を選ぶ）。'
+Write-Host '「cb」が見つからないと言われたら、ターミナルを開き直してください。'

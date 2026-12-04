@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // コマンドの実行係。スクリプトを動かしたい PC で常駐させる。
-// 同じフォルダの commands.json に書いたコマンドだけを実行する (掲示板から届くのはコマンド名だけ)。
+// ~/.claude-board/commands.json に書いたコマンドだけを実行する (掲示板から届くのはコマンド名だけ)。
 // 掲示板で「/名前」と送ると、2秒以内にここが受け取って実行し、結果を掲示板に返す。
 //
 // ログイン画面などを出すスクリプトはデスクトップに表示する必要があるので、
@@ -13,7 +13,7 @@ import { USER_DIR, api, loadConfig, type Config } from './lib'
 type Command = { description?: string; run: string[]; cwd?: string; timeoutSec?: number }
 type CommandFile = { name?: string; commands: Record<string, Command> }
 
-// HOST 版: claude-board.js にまとめて「claude-board runner」で起動する。
+// claude-board.js にまとめたものを「claude-board.js runner」で起動する。
 // commands.json は ~/.claude-board に置く (config.json と同じ場所。作業フォルダには置かない)
 let cfg: Config
 const FILE = process.env.CLAUDE_BOARD_COMMANDS ?? join(USER_DIR, 'commands.json')

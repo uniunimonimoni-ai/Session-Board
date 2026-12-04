@@ -17,7 +17,7 @@ export type Config = {
   backupDir?: string       // 自動バックアップ (1日1回の zip) の置き場所 (既定は止めてある)
   backupKeepDays?: number  // バックアップを残す日数 (既定 30、0 で消さない)
   userToken?: string // 画面 (スマホ・ブラウザ) 用。全スレッドを読み書きでき、コマンドを送れる
-  // マシンごとの token・そのマシンの PC 名・伝言板の中継を許すか・グループ
+  // マシンごとの token・そのマシンの PC 名 (古い版の移行用。普通は空)・外部からの中継通知を許すか (普通は使わない)・グループ
   // group: マシン間の伝言は同じグループのマシン同士だけ (既定 "home"。会社の PC は "office")
   machines?: Record<string, { token: string; hosts?: string[]; relay?: boolean; group?: string }>
   machine?: string   // サーバーの PC 自身のマシン名 (この PC の Channel・hook が使う)
@@ -28,7 +28,7 @@ export type Config = {
 // クライアント (Channel・hook) の設定を置く場所。作業フォルダには置かない (token が入るため)
 export const USER_DIR = join(homedir(), '.claude-board')
 
-// 設定ファイルの探し方: 環境変数 → スクリプトと同じフォルダ (掲示板サーバーの C:\claude-board) → ~/.claude-board
+// 設定ファイルの探し方: 環境変数 → スクリプトと同じフォルダ (掲示板サーバーのフォルダ) → ~/.claude-board
 // exe にしたときは import.meta.dir が仮想のフォルダになるので、exe の置き場所も見る
 export function configPath() {
   const cands = [

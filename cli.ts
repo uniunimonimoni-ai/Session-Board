@@ -102,7 +102,7 @@ async function setup() {
   if (!name) throw new Error('--name <呼び名> を付けてください (例: PC1、LAB、NOTE)')
   mkdirSync(USER_DIR, { recursive: true })
 
-  // 1. bun.exe と claude-board.js を ~/.claude-board に置く (Z: の共有から実行しても、共有が外れたら動かなくなるため)
+  // 1. bun.exe と claude-board.js を ~/.claude-board に置く (ネットワークの共有フォルダから実行しても、共有が外れたら動かなくなるため)
   for (const [from, to] of [[process.execPath, BUN], [Bun.main, JS]]) {
     if (from.toLowerCase() === to.toLowerCase()) continue
     if (basename(from).toLowerCase() !== basename(to).toLowerCase())

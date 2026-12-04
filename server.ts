@@ -751,7 +751,7 @@ Bun.serve({
         }
         const author = authorFor(body.author, 'user')
         let kind: Kind = ['chat', 'status', 'permission', 'notice'].includes(body.kind) ? body.kind : 'chat'
-        // 伝言板の新着通知 (kind: relay): 中継を許されたマシンが、共有スレッドに宛先付きで書いたものだけ。
+        // 外部からの中継通知 (kind: relay。machines の relay: true のマシンだけ。普通は使わない): 中継を許されたマシンが、共有スレッドに宛先付きで書いたものだけ。
         // ほかのマシンが relay を名乗っても普通の投稿にし、印 (relay / to) も外す (Channel が偽の通知を届けないように)
         let meta = body.meta && typeof body.meta === 'object' ? { ...body.meta } : undefined
         if (body.kind === 'relay' || meta?.relay) {
