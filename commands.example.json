@@ -1,0 +1,14 @@
+{
+  "name": "PC1",
+  "commands": {
+    "backup": {
+      "description": "作業フォルダのバックアップ（例）",
+      "run": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:/scripts/backup.ps1"],
+      "timeoutSec": 180
+    },
+    "hello": {
+      "description": "動作確認（PC 名と時刻を返す）",
+      "run": ["powershell", "-NoProfile", "-Command", "Write-Output \"$env:COMPUTERNAME $(Get-Date)\""]
+    }
+  }
+}

@@ -1,0 +1,29 @@
+# 依存・配布物・実行ファイル
+node_modules/
+dist/
+*.exe
+bun.exe
+
+# token の入るもの・各 PC の設定
+config.json
+config.json.*
+commands.json
+*.local.json
+.env*
+
+# 掲示板の保存データ・添付・バックアップ
+data/
+uploads/
+backup-*/
+
+# 手動の版 (.bak) と、タスクの書き出し (中身に PC の情報が入る)
+*.bak
+*.bak-*
+*.bak.*
+claude-board-task*.xml
+
+# マイ・アイコン (画面から足した自分の画像)
+avatar-lib/my-*.png
+
+# 他のマシンへ渡す写し
+*.bundle

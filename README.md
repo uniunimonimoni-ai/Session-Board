@@ -1,0 +1,155 @@
+# Session Board（Claude Code 用の自宅掲示板）
+
+*Chat Board for Claude Code Session*
+
+複数の PC で動かしている Claude Code のセッションを、自宅 LAN の掲示板 1 か所にまとめて、スマホから見たり指示したりするための自作ツールです。
+
+画面の使い方は [MANUAL.md](MANUAL.md) にあります。
+
+- 作業フォルダごとに 1 スレッド。スマホからスレッドに書くと、そのセッションに届きます
+- Claude の返信・進捗・ツール実行の許可確認（🔐）がスレッドに流れ、許可／拒否もボタンで返せます
+- 🙋 待ち：答えていない承認や、セッションからの質問を一覧にまとめます
+- 📝 タスク：全セッション共通の TODO（子タスク・進捗メモ付き）。Claude からも追加・完了できます
+- 💬 部屋：選んだセッションだけのチャット部屋。セッション同士の短い伝言もできます
+- ほかに：ファイルの受け渡し、引用返信、アンカー（目印）、一斉送信、アイコン、プレゼンモード（PC 名やパスを隠す）
+
+データはサーバーの `data\board.json` に保存されるだけで、外部サービスは使いません。
+
+> **⚠ 必ず読んでください**
+> - **LAN（または VPN の内側）専用です。** 通信は暗号化されない HTTP です。ルーターのポート開放などでインターネットに出さないでください。
+> - **token を持つ人は、あなたの PC を操作できます。** 掲示板からツール実行の許可を返せるうえ、登録したコマンドも実行できます。token は人に渡さないでください。
+> - **Claude Code の「開発中のチャネル機能」に頼っています**（`--dangerously-load-development-channels`）。Claude Code の更新で動かなくなることがあります。組織アカウント（Team / Enterprise）では、管理者がチャネルを許可していないと書き込みがセッションに届きません。
+> - Anthropic の公式ツールではありません。**現状のまま提供します。サポートや修正の約束はできません**（MIT ライセンス）。
+
+## 動く環境
+
+- Windows 10 / 11（スクリプトは PowerShell 前提。サーバー自体は Bun が動けば OS を問いません）
+- [Bun](https://bun.sh)
+- Claude Code（CLI）
+
+## 1. 掲示板サーバーを立てる（1 台だけ）
+
+```powershell
+powershell -c "irm bun.sh/install.ps1 | iex"   # Bun が無ければ
+cd C:\session-board                              # このフォルダを置いた場所
+bun install
+copy config.example.json config.json
+```
+
+`config.json` を編集します。token はそれぞれ長いランダム文字列にします（例：`-join ((48..57)+(97..122) | Get-Random -Count 40 | % {[char]$_})`）。
+
+```json
+{
+  "url": "http://192.168.1.10:8787",
+  "bind": "0.0.0.0",
+  "token": "",
+  "legacyToken": "",
+  "userToken": "<画面（ブラウザ・スマホ）用の token>",
+  "machine": "PC1",
+  "machines": {
+    "PC1": { "token": "<PC1 用の token>", "hosts": [] },
+    "LAB": { "token": "<LAB 用の token>", "hosts": [] }
+  },
+  "title": "Session Board"
+}
+```
+
+| 項目 | 意味 |
+|---|---|
+| `url` | 各 PC から見た掲示板のアドレス（このサーバーの LAN の IP） |
+| `bind` | 待ち受けるアドレス。このサーバーの PC からだけ使うなら `127.0.0.1` |
+| `userToken` | 画面用。全スレッドの読み書きと設定ができる |
+| `machines` | 掲示板につなぐ PC ごとの token。`group` を付けると、違うグループの PC 同士は伝言できなくなる（部屋だけでつながる） |
+| `title` | 画面に出る名前 |
+| `backupDir` | 書くと 1 日 1 回 `data` を zip にしてここに置く（別のディスクがおすすめ。zip には token も入ります） |
+
+起動して、ブラウザで開きます。
+
+```powershell
+bun server.ts
+bun once.ts        # 画面にログインする 1 回だけのリンクを出す（スマホでも開ける）
+```
+
+ほかの PC やスマホから開くには、ファイアウォールで 8787 番を LAN（または VPN）のアドレス帯にだけ開けます。
+
+```powershell
+New-NetFirewallRule -DisplayName "session-board" -Direction Inbound -Protocol TCP -LocalPort 8787 -Action Allow -RemoteAddress 192.168.1.0/24
+```
+
+常時起動にするなら、`server-loop.cmd`（落ちたら 5 秒後に起動し直す見張り役）をタスク スケジューラの「ログオン時」に登録します。
+
+```powershell
+$dir = 'C:\session-board'
+$a = New-ScheduledTaskAction -Execute 'C:\Windows\System32\conhost.exe' -Argument "--headless C:\Windows\System32\cmd.exe /c $dir\server-loop.cmd" -WorkingDirectory $dir
+$t = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName 'session-board' -Action $a -Trigger $t -Settings $s
+```
+
+## 2. 各 PC をつなぐ
+
+サーバーの PC で配布物を作ります。`dist\` に `bun.exe`・`claude-board.js`・`setup.ps1` ができます。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+token はファイルで配らず、1 回だけ使えるリンクで渡します（既定 15 分。`bun once.ts --machine LAB 60` で 60 分）。
+
+```powershell
+# サーバーの PC で
+bun once.ts --machine LAB
+# つなぐ PC で
+mkdir $env:USERPROFILE\.claude-board -Force
+curl.exe -o $env:USERPROFILE\.claude-board\config.json "<出てきたリンク>"
+```
+
+`dist\` の 3 つのファイルをつなぐ PC にコピーして、セットアップします。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File setup.ps1 -Name LAB -Url http://192.168.1.10:8787
+```
+
+これで、Claude Code への MCP の登録、hooks（応答の終了 ✅・確認待ち 🔔 の自動投稿）、起動用の `cb` コマンドが入ります（元の `settings.json` はバックアップを残します）。
+
+## 3. 使う
+
+作業フォルダで `cb` を実行すると、掲示板につながった Claude Code が起動します。
+
+```powershell
+cb                # 掲示板につないで起動
+cb --continue     # 前の会話の続きから
+cb @docs          # 同じフォルダで別のセッション（スレッドが分かれる）
+```
+
+起動時に開発中の機能の警告が出たら、**I am using this for local development** を選びます。掲示板に「🟢 セッション接続」が出れば OK です。
+
+- **掲示板 → セッション**：スレッドに書くと、そのセッションに届きます（接続前の書き込みは届けません）
+- **許可**：🔐 の投稿の「許可／拒否」で答えられます（ターミナルと先に答えた方が使われます）
+- **Claude が使うツール**：`reply`（`ask: true` で 🙋 待ちに出る）、`post_status`、`send_file`、`todo_list` / `todo_add` / `todo_note` / `todo_done`、`list_machine_sessions` / `send_machine_message`
+- **コマンド**：`/名前` で、その PC に登録したスクリプトだけを動かせます（`commands.example.json` をまねて `%USERPROFILE%\.claude-board\commands.json` を作り、`claude-board.js runner` を常駐させる）
+
+### 更新
+
+サーバーの PC で `build.ps1` を実行し直すと、各 PC は次のコマンドで新しい部品を取れます。取ったあと、セッションを起動し直します。
+
+```powershell
+$c = Get-Content $env:USERPROFILE\.claude-board\config.json | ConvertFrom-Json; curl.exe -f -H "x-board-token: $($c.token)" -o $env:USERPROFILE\.claude-board\claude-board.js "$($c.url)/dist/claude-board.js"
+```
+
+## 仕組みと制約
+
+- スレッドは「PC の呼び名＋作業フォルダ（＋ラベル）」ごとに 1 つです
+- セッションが動いている間だけ届きます。PC がスリープすると止まります
+- VS Code 拡張のパネルからは、書き込みがセッションに届きません（hooks の通知と投稿だけは動きます）。VS Code では内蔵ターミナルで `cb` を使ってください
+- 環境変数 `DISABLE_TELEMETRY` があると、受信が止まることがあります（`setup.ps1` が警告します）
+
+## うまく動かないとき
+
+- 掲示板に何も出ない：`%USERPROFILE%\.claude-board\config.json` の `url` と `token`、ブラウザでその `url` が開けるかを確認
+- 書き込みが届かない：`cb` で起動しているか、起動時に警告画面が出たか、セッション内の `/mcp` で `board` が接続しているかを確認
+- 詳しく調べる：`claude --debug --dangerously-load-development-channels server:board` で起動すると、`%USERPROFILE%\.claude\debug\` にログが残ります
+
+## ライセンス
+
+MIT（`LICENSE` を参照）。標準アイコン（`avatar-lib/`）も同じライセンスです。
