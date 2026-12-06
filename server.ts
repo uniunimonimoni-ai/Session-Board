@@ -993,6 +993,7 @@ textarea{flex:1;font:inherit;padding:8px;border-radius:8px;border:1px solid var(
 .lib .libadd{display:flex;flex-direction:column;align-items:center;justify-content:center;aspect-ratio:1;border:2px dashed var(--line);border-radius:50%;cursor:pointer;font-size:18px;line-height:1.1;color:var(--sub);text-align:center}.lib .libadd small{font-size:9px}.lib .libadd:hover{border-color:var(--acc)}
 #qt{display:flex;gap:8px;align-items:flex-start;padding:6px 12px;background:var(--card);border-top:1px solid var(--line);font-size:13px;color:var(--sub)}#qt[hidden]{display:none}#qt span{flex:1;min-width:0;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:pre-wrap;border-left:3px solid var(--acc);padding-left:8px}#qt button{padding:0 8px}
 .qb{font-size:13px;color:var(--sub);border-left:3px solid var(--acc);padding:2px 8px;margin:2px 0 6px;cursor:pointer;white-space:pre-wrap;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}.qb b{color:var(--ink);font-weight:600}
+#pend{display:flex;gap:8px;padding:8px 12px 0;overflow-x:auto;background:var(--card);border-top:1px solid var(--line)}#pend[hidden]{display:none}#pend .pf{position:relative;flex:none;width:72px;height:72px;border:1px solid var(--line);border-radius:8px;overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--sub);text-align:center;word-break:break-all;padding:2px}#pend .pf img{width:100%;height:100%;object-fit:cover}#pend .pf button{position:absolute;top:2px;right:2px;width:22px;height:22px;padding:0;border-radius:50%;line-height:20px;font-size:12px;background:rgba(0,0,0,.6);color:#fff;border:0}
 #qk{display:flex;gap:6px;padding:8px 10px 0;overflow-x:auto;background:var(--card);border-top:1px solid var(--line);scrollbar-width:none}#qk[hidden]{display:none}
 #qk button{flex:none;border-radius:999px;padding:5px 12px;font-size:14px;white-space:nowrap}#qk+form{border-top:none}
 #hm{display:contents}#more{display:none}header{position:relative}
@@ -1005,7 +1006,7 @@ header button{padding:6px 8px}.wrap{grid-template-columns:1fr}.wrap.open #main{d
 <button id="more" title="メニュー">⋯</button><div id="hm"><button id="archl" data-lb="アーカイブも表示" title="アーカイブしたスレッドも一覧に出す">🗃</button><button id="pres" data-lb="プレゼンモード" title="プレゼンモード（アイコンを標準に戻し、PC 名・作業フォルダ・パスを隠す。この端末だけ）">🎭</button><button id="icons" data-lb="アイコン設定" title="ユーザーアイコンの設定">⚙</button>
 <button id="exp" data-lb="書き出し" hidden title="このスレッドを書き出す（Markdown でダウンロード）">💾</button><button id="arch" data-lb="アーカイブ" hidden>📦</button><button id="priv" data-lb="プライベート" hidden title="プライベートの切り替え（画面と、このスレッドの PC だけが読める）">👁</button><button id="keep" data-lb="削除禁止" hidden title="削除禁止（永久保存）の切り替え">🔓</button><button id="redit" data-lb="部屋の参加者" hidden title="部屋の参加者を変える">👥</button><button id="del" data-lb="削除" hidden title="このスレッドを削除">🗑</button></div></header>
 <div class="wrap" id="wrap"><div id="list"></div><div id="main"><div id="msgs"></div>
-<div id="cmds" hidden></div><div id="qt" hidden></div><div id="qk" hidden></div><form id="f"><label class="att" id="attl" title="画像・ファイルを添付">📎<input type="file" id="file" multiple hidden></label><textarea id="txt" placeholder="このスレッドのセッションに送る (Ctrl+Enter)"></textarea><button class="pri">送信</button></form></div></div>
+<div id="cmds" hidden></div><div id="qt" hidden></div><div id="qk" hidden></div><div id="pend" hidden></div><form id="f"><label class="att" id="attl" title="画像・ファイルを添付">📎<input type="file" id="file" multiple hidden></label><textarea id="txt" placeholder="このスレッドのセッションに送る (Ctrl+Enter)"></textarea><button class="pri">送信</button></form></div></div>
 <script>
 if(location.search)history.replaceState(null,'','/');
 let cmds=[],showArch=!!localStorage.getItem('showArch'),seq=0,threads=[],todos=[],msgs={},exp=new Set(),mainKey='',stick=true,sel=localStorage.getItem('sel')||'__todo',seen=JSON.parse(localStorage.getItem('seen')||'{}');
@@ -1210,7 +1211,7 @@ async function send(text){if(!text.trim())return;
  if(sel==='__todo')await api('/api/todos',{method:'POST',body:JSON.stringify({text})});
  else{const qt=quoteText(text);await api('/api/threads/'+encodeURIComponent(sel)+'/messages',{method:'POST',body:JSON.stringify({author:'user',kind:'chat',text:qt.text,meta:qt.meta})});quote=null;showQuote()}
  await poll();render(true)}
-$('#list').onclick=e=>{const el=e.target.closest('.th');if(!el)return;if(el.dataset.id==='__roomnew'){roomEdit={id:'',name:'新しい部屋',members:[]};sel='__roomedit';$('#wrap').classList.remove('open');mainKey='';render(true);return}if(el.dataset.id!==sel){quote=null;showQuote()}sel=el.dataset.id;localStorage.setItem('sel',sel);$('#wrap').classList.remove('open');render(true)};
+$('#list').onclick=e=>{const el=e.target.closest('.th');if(!el)return;if(el.dataset.id==='__roomnew'){roomEdit={id:'',name:'新しい部屋',members:[]};sel='__roomedit';$('#wrap').classList.remove('open');mainKey='';render(true);return}if(el.dataset.id!==sel){quote=null;showQuote();clearPend()}sel=el.dataset.id;localStorage.setItem('sel',sel);$('#wrap').classList.remove('open');render(true)};
 $('#back').onclick=()=>$('#wrap').classList.add('open');
 // スマホ: 上のボタンは ⋯ のメニューにまとめる。どこかを押したら閉じる (メニューのボタンは、その操作のあとに閉じる)
 $('#more').onclick=e=>{e.stopPropagation();$('header').classList.toggle('menu')};
@@ -1325,19 +1326,27 @@ $('#msgs').onchange=async e=>{const mem=e.target.dataset.mem;
  const id=e.target.dataset.todo;if(!id)return;const rest=todos.filter(c=>c.parent===Number(id)&&!c.done).length;
  const cascade=e.target.checked&&rest>0&&confirm('残りの子タスク '+rest+' 件も一緒に完了にしますか？（キャンセルで親だけ完了）');
  await api('/api/todos/'+id,{method:'POST',body:JSON.stringify({done:e.target.checked,cascade})});await poll();render()};
-async function upload(files){files=[...files];if(!files.length||sel==='__wait'||sel==='__icons'||sel==='__anchors'||sel==='__bc')return;
+// 添付はすぐ送らず、入力欄の上に並べる (✕ で外せる)。送信ボタンで本文と一緒にまとめて送る
+let pend=[];
+function showPend(){const b=$('#pend');b.hidden=!pend.length;
+ b.innerHTML=pend.map((p,i)=>'<div class="pf">'+(p.url?'<img src="'+p.url+'">':'📄<br>'+esc(p.f.name||'ファイル'))+'<button type="button" data-unpend="'+i+'" title="外す">✕</button></div>').join('')}
+function clearPend(){for(const p of pend)if(p.url)URL.revokeObjectURL(p.url);pend=[];showPend()}
+$('#pend').onclick=e=>{const i=e.target.dataset.unpend;if(i===undefined)return;const p=pend.splice(Number(i),1)[0];if(p&&p.url)URL.revokeObjectURL(p.url);showPend()};
+function upload(files){files=[...files];if(!files.length||sel==='__wait'||sel==='__icons'||sel==='__anchors'||sel==='__bc')return;
  if(sel==='__todo'){alert('ファイルはスレッドに送れます（タスクには添付できません）');return}
  if(files.some(f=>f.size>50*1048576)){alert('50MB より大きいファイルは送れません');return}
+ for(const f of files)pend.push({f,url:f.type.startsWith('image')?URL.createObjectURL(f):''});showPend();$('#txt').focus()}
+async function sendPend(){const files=pend.map(p=>p.f);
  const fd=new FormData();for(const f of files)fd.append('file',f);fd.append('text',$('#txt').value);
  const r=await fetch('/api/threads/'+encodeURIComponent(sel)+'/upload',{method:'POST',body:fd});
  if(!r.ok){const e=await r.json().catch(()=>({}));alert('送れませんでした: '+(e.error||r.status));return}
- $('#txt').value='';await poll();render(true)}
-$('#file').onchange=async e=>{await upload(e.target.files);e.target.value=''};
+ clearPend();$('#txt').value='';await poll();render(true)}
+$('#file').onchange=e=>{upload(e.target.files);e.target.value=''};
 $('#txt').onpaste=e=>{const fs=[...(e.clipboardData?e.clipboardData.files:[])];if(fs.length){e.preventDefault();upload(fs)}};
 // PC ではファイルを画面にドラッグ＆ドロップしても送れる
 $('#main').addEventListener('dragover',e=>{if(!sel.startsWith('__'))e.preventDefault()});
 $('#main').addEventListener('drop',e=>{if(sel==='__todo'||!e.dataTransfer.files.length)return;e.preventDefault();upload(e.dataTransfer.files)});
-$('#f').onsubmit=e=>{e.preventDefault();const v=$('#txt').value;$('#txt').value='';$('#cmds').hidden=true;send(v)};
+$('#f').onsubmit=e=>{e.preventDefault();if(pend.length){$('#cmds').hidden=true;sendPend();return}const v=$('#txt').value;$('#txt').value='';$('#cmds').hidden=true;send(v)};
 $('#txt').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();$('#f').requestSubmit()}};
 if(innerWidth<=720)$('#wrap').classList.add('open');poll().then(()=>render(true));setInterval(()=>{if(!busy)poll()},3000);
 </script></body></html>`
