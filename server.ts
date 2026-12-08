@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
-// 掲示板サーバー本体。データは data/board.json に保存する
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+// 掲示板サーバー本体。データは data/board.json (書き込み以外) と data/threads/<スレッドID>.json (スレッドごとの書き込み) に保存する
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadConfig } from './lib'
 
@@ -26,6 +26,8 @@ const HOST = cfg.bind ?? '0.0.0.0'
 const APP_NAME: string = String((cfg as any).title ?? 'Session Board')
 const esc = (v: string) => v.replace(/[&<>"'\\]/g, c => `&#${c.charCodeAt(0)};`)
 const DATA = join(DATA_DIR, 'board.json')
+const THREAD_DIR = join(DATA_DIR, 'threads')
+const threadFile = (id: string) => join(THREAD_DIR, encodeURIComponent(id) + '.json')
 const UPLOAD_DIR = join(DATA_DIR, 'uploads')
 const AVATAR_DIR = join(DATA_DIR, 'avatars')
 const AVATAR_LIB = join(import.meta.dir, 'avatar-lib')
@@ -34,6 +36,7 @@ const MAX_UPLOAD = 50 * 1024 * 1024
 const IMAGE_EXT: Record<string, string> = {
   'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'image/heic': 'heic', 'image/heif': 'heic',
 }
+// 書き込みはスレッドごとに最新 MAX_MESSAGES 件まで残す (超えたらそのスレッドの古いものから消す)
 const MAX_MESSAGES = 5000
 const ONLINE_MS = 20_000
 
@@ -42,7 +45,7 @@ type Author = 'user' | 'claude' | 'hook' | 'system'
 type Kind = 'chat' | 'status' | 'permission' | 'notice' | 'relay' | 'dm'
 // machine: 投稿したマシン (マシンの token で書かれたとき。画面のアイコンと名前に使う)
 type Msg = { seq: number; thread: string; author: Author; kind: Kind; text: string; ts: number; meta?: Record<string, string>; machine?: string }
-type Thread = { id: string; title: string; path?: string; host?: string; created: number; updated: number; lastSeen?: number; archived?: boolean; archivedAt?: number; keep?: boolean; private?: boolean; machine?: string; room?: { members: string[] } }
+type Thread = { id: string; title: string; path?: string; host?: string; created: number; updated: number; lastSeen?: number; archived?: boolean; archivedAt?: number; keep?: boolean; noBackup?: boolean; alert?: string; alertSeq?: number; private?: boolean; machine?: string; room?: { members: string[] } }
 // parent: 親タスクの id (子タスクは 1 段だけ)。notes: 進捗メモ (by は 'user' かマシン名)
 type TodoNote = { ts: number; text: string; by: string }
 type Todo = { id: number; text: string; done: boolean; thread?: string; created: number; doneAt?: number; parent?: number; notes?: TodoNote[] }
@@ -58,7 +61,33 @@ type Broadcast = { id: number; ts: number; group: string; groupName: string; tex
 
 let state: State = { seq: 0, todoSeq: 0, threads: {}, messages: [], todos: [], avatars: {}, presAvatars: {}, anchors: [], anchorSeq: 0,
   quick: ['お願いします', 'OKです', 'ちょっと待って', '進めて', 'ありがとう'], groups: [], broadcasts: [], bcSeq: 0, waitDone: [], waitAdd: [] }
-if (existsSync(DATA)) state = { ...state, ...JSON.parse(readFileSync(DATA, 'utf8')) }
+// 書き込みが変わったスレッド (保存のとき、そのスレッドのファイルだけ書き直す) と、ファイルを消すスレッド
+const dirtyThreads = new Set<string>()
+const goneThreads = new Set<string>()
+let boardHasMessages = false
+if (existsSync(DATA)) {
+  const raw = JSON.parse(readFileSync(DATA, 'utf8'))
+  state = { ...state, ...raw }
+  // 以前の形式 (board.json に書き込みも全部入り): 読み込んで、次の保存でスレッドごとのファイルに分ける
+  boardHasMessages = Array.isArray(raw.messages)
+}
+if (boardHasMessages) {
+  for (const m of state.messages) dirtyThreads.add(m.thread)
+  log(`[save] board.json の書き込み ${state.messages.length} 件を、スレッドごとのファイルに分けます`)
+} else {
+  state.messages = []
+  try {
+    for (const f of readdirSync(THREAD_DIR)) {
+      if (!f.endsWith('.json')) continue
+      try { state.messages.push(...JSON.parse(readFileSync(join(THREAD_DIR, f), 'utf8'))) }
+      catch (e) { log(`[load] ${f} を読めませんでした: ${errText(e)}`) }
+    }
+  } catch {}
+  state.messages.sort((a, b) => a.seq - b.seq)
+}
+const threadCount = new Map<string, number>()
+for (const m of state.messages) threadCount.set(m.thread, (threadCount.get(m.thread) ?? 0) + 1)
+if (boardHasMessages) setTimeout(() => save(0), 1000)
 
 // 保存: 一時ファイルに書いてから置き換える。Windows ではウイルス対策などが board.json を一瞬つかんでいて
 // 置き換えが失敗する (EPERM / EBUSY) ことがあるので、失敗したら記録して少し待ってやり直す (落とさない)
@@ -69,8 +98,19 @@ function save(delay = 300) {
   saveTimer = setTimeout(() => {
     saveTimer = null
     try {
-      mkdirSync(DATA_DIR, { recursive: true })
-      writeFileSync(DATA + '.tmp', JSON.stringify(state))
+      mkdirSync(THREAD_DIR, { recursive: true })
+      for (const id of [...dirtyThreads]) {
+        const f = threadFile(id)
+        writeFileSync(f + '.tmp', JSON.stringify(state.messages.filter(m => m.thread === id)))
+        renameSync(f + '.tmp', f)
+        dirtyThreads.delete(id)
+      }
+      for (const id of [...goneThreads]) {
+        try { unlinkSync(threadFile(id)) } catch (e: any) { if (e?.code !== 'ENOENT') throw e }
+        goneThreads.delete(id)
+      }
+      const { messages: _, ...rest } = state
+      writeFileSync(DATA + '.tmp', JSON.stringify(rest))
       renameSync(DATA + '.tmp', DATA)
       if (saveFails) log(`[save] ${saveFails} 回失敗したあと、保存できました`)
       saveFails = 0
@@ -99,6 +139,7 @@ function deleteThread(id: string) {
     if (f) { try { unlinkSync(join(UPLOAD_DIR, f)) } catch {} }
   }
   state.messages = state.messages.filter(m => m.thread !== id)
+  threadCount.delete(id); dirtyThreads.delete(id); goneThreads.add(id)
   for (const t of state.todos) if (t.thread === id) delete t.thread
   delete state.threads[id]
   save()
@@ -121,16 +162,58 @@ function autoTidy() {
 setTimeout(autoTidy, 5_000)
 setInterval(autoTidy, 3_600_000)
 
-// 自動バックアップ: 1日1回、data フォルダと config.json を zip にして backupDir に置き、backupKeepDays より古いものを消す。
+// 自動バックアップ: 1日1回、data フォルダ (添付を除く) と config.json を zip にして backupDir に置き、backupKeepDays より古いものを消す。
 // 既定は止めてある (backupDir に別のディスクのフォルダを書くと動く)・30日。失敗は server.log に残して続ける
 const BACKUP_DIR = cfg.backupDir ?? ''
 const BACKUP_KEEP_DAYS = Number(cfg.backupKeepDays ?? 30)
 const ymd = (d = new Date()) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
 let backupFailedDay = ''
+// 添付 (data/uploads) は zip に入れず、毎時 backupDir/uploads へ新しいものだけコピーする (差分コピー)。
+// 「添付をバックアップしない」にしたスレッド (noBackup) の添付はコピーしない。
+// 添付の差分コピー。元から消えた添付は、消えたのに気づいてから backupKeepDays たったらバックアップからも消す
+// (気づいた時刻は backupDir/uploads-index.json に覚えておく)
+function syncUploads() {
+  const dst = join(BACKUP_DIR, 'uploads')
+  const idxFile = join(BACKUP_DIR, 'uploads-index.json')
+  mkdirSync(dst, { recursive: true })
+  const owner = new Map<string, string>()
+  for (const m of state.messages) { const f = m.meta?.image ?? m.meta?.attach; if (f) owner.set(f, m.thread) }
+  let src: string[] = []
+  try { src = readdirSync(UPLOAD_DIR) } catch {}
+  const srcSet = new Set(src)
+  let copied = 0, bytes = 0, skipped = 0
+  for (const f of src) {
+    const th = owner.get(f)
+    if (th && state.threads[th]?.noBackup) { skipped++; continue }
+    const s = join(UPLOAD_DIR, f), d = join(dst, f)
+    const st = statSync(s)
+    if (!st.isFile() || f.endsWith('.tmp')) continue
+    if (existsSync(d) && statSync(d).size === st.size) continue
+    copyFileSync(s, d + '.tmp')
+    renameSync(d + '.tmp', d)
+    copied++; bytes += st.size
+  }
+  let miss: Record<string, number> = {}
+  try { miss = JSON.parse(readFileSync(idxFile, 'utf8')).missingSince ?? {} } catch {}
+  const now = Date.now()
+  let removed = 0
+  const have = new Set<string>()
+  for (const f of readdirSync(dst)) {
+    if (f.endsWith('.tmp')) { try { unlinkSync(join(dst, f)) } catch {} continue }
+    if (srcSet.has(f)) continue
+    have.add(f)
+    miss[f] ??= now
+    if (BACKUP_KEEP_DAYS > 0 && now - miss[f] > BACKUP_KEEP_DAYS * DAY) { unlinkSync(join(dst, f)); have.delete(f); removed++ }
+  }
+  for (const f of Object.keys(miss)) if (!have.has(f)) delete miss[f]
+  writeFileSync(idxFile, JSON.stringify({ missingSince: miss }))
+  if (copied || removed) log(`[backup] 添付: ${copied} 個コピー (${Math.round(bytes / 1024)} KB)、${removed} 個削除、バックアップしないスレッドの分 ${skipped} 個`)
+}
 function autoBackup() {
   if (!BACKUP_DIR) return
   try {
     mkdirSync(BACKUP_DIR, { recursive: true })
+    syncUploads()
     const today = ymd()
     const files = readdirSync(BACKUP_DIR).filter(f => /^board-\d{8}-\d{4}\.zip$/.test(f))
     if (!files.some(f => f.startsWith(`board-${today}-`))) {
@@ -138,7 +221,7 @@ function autoBackup() {
       const now = new Date()
       const out = join(BACKUP_DIR, `board-${today}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}.zip`)
       // Windows 10 以降に入っている tar (bsdtar)。-a で拡張子から zip にする
-      const r = Bun.spawnSync(['tar', '-a', '-c', '-f', out, '--exclude', '*.tmp', '--exclude', 'login-once.json', '-C', import.meta.dir, 'data', 'config.json'], { stdout: 'pipe', stderr: 'pipe' })
+      const r = Bun.spawnSync(['tar', '-a', '-c', '-f', out, '--exclude', '*.tmp', '--exclude', 'login-once.json', '--exclude', 'data/uploads', '-C', import.meta.dir, 'data', 'config.json'], { stdout: 'pipe', stderr: 'pipe' })
       if (r.exitCode !== 0) throw new Error(`tar の終了コード ${r.exitCode}: ${r.stderr.toString().trim()}`)
       log(`[backup] 作りました: ${out} (${Math.round(statSync(out).size / 1024)} KB)`)
       backupFailedDay = ''
@@ -163,7 +246,17 @@ function addMessage(thread: string, author: Author, kind: Kind, text: string, me
   t.updated = Date.now()
   const m: Msg = { seq: ++state.seq, thread, author, kind, text: String(text).slice(0, 20_000), ts: Date.now(), meta, ...(machine ? { machine } : {}) }
   state.messages.push(m)
-  if (state.messages.length > MAX_MESSAGES) state.messages.splice(0, state.messages.length - MAX_MESSAGES)
+  // 止まった印 (ログイン切れ・上限など。hook.ts の StopFailure が meta.alert を付ける)。次に Claude が書くか応答が終われば消す
+  if (author === 'hook' && meta?.alert) { t.alert = meta.alert; t.alertSeq = m.seq }
+  else if (t.alert && (author === 'claude' || author === 'hook')) { delete t.alert; delete t.alertSeq }
+  goneThreads.delete(thread)
+  dirtyThreads.add(thread)
+  const n = (threadCount.get(thread) ?? 0) + 1
+  if (n > MAX_MESSAGES) {
+    const i = state.messages.findIndex(x => x.thread === thread)
+    state.messages.splice(i, 1)
+    threadCount.set(thread, n - 1)
+  } else threadCount.set(thread, n)
   save()
   return m
 }
@@ -267,13 +360,14 @@ function waitsView() {
     if (m.author === 'user') lastUser[m.thread] = m.seq
     else if (m.author === 'claude' && m.kind !== 'permission') lastClaude[m.thread] = m.seq
   }
-  const out: { seq: number; thread: string; kind: 'perm' | 'ask' | 'pin' | 'auto'; text: string; ts: number }[] = []
+  const out: { seq: number; thread: string; kind: 'perm' | 'ask' | 'pin' | 'auto' | 'alert'; text: string; ts: number }[] = []
   const added = new Set(state.waitAdd), lastChat: Record<string, Msg> = {}
   for (const m of state.messages) if (m.author === 'claude' && m.kind === 'chat') lastChat[m.thread] = m
   const QRE = /([？?]|ますか|でしょうか|ませんか|ください|下さい|お願いします|どうしますか|いいですか|よいですか|教えて)[。！!）)：:\s]*$/
   for (const m of state.messages) {
     if (done.has(m.seq) || !state.threads[m.thread]) continue
     if (added.has(m.seq)) { out.push({ seq: m.seq, thread: m.thread, kind: 'pin', text: m.text.slice(0, 300), ts: m.ts }); continue }
+    if (state.threads[m.thread].alertSeq === m.seq) { out.push({ seq: m.seq, thread: m.thread, kind: 'alert', text: m.text.slice(0, 300), ts: m.ts }); continue }
     if (m.kind === 'permission' && m.meta?.request_id) {
       const re = new RegExp('^(y|yes|n|no)\\s+' + m.meta.request_id + '$', 'i')
       const answered = state.messages.some(x => x.thread === m.thread && x.seq > m.seq && x.author === 'user' && re.test(x.text.trim()))
@@ -796,7 +890,7 @@ Bun.serve({
     }
 
     // ここから下のスレッド操作 (アーカイブ・削除禁止・プライベート・削除) は画面からだけ
-    if (/^\/api\/threads\/[^/]+\/(archive|keep|private|delete)$/.test(p) && !isUser) return forbidden()
+    if (/^\/api\/threads\/[^/]+\/(archive|keep|nobackup|private|delete)$/.test(p) && !isUser) return forbidden()
 
     // プライベート: 画面と、そのスレッドのマシンだけが読める
     m = p.match(/^\/api\/threads\/([^/]+)\/private$/)
@@ -824,6 +918,16 @@ Bun.serve({
       const t = state.threads[decodeURIComponent(m[1])]
       if (!t) return json({ error: 'not found' }, 404)
       t.keep = body.keep !== false
+      save()
+      return json(t)
+    }
+
+    // 添付をバックアップしない: { noBackup: true/false }
+    m = p.match(/^\/api\/threads\/([^/]+)\/nobackup$/)
+    if (m && req.method === 'POST') {
+      const t = state.threads[decodeURIComponent(m[1])]
+      if (!t) return json({ error: 'not found' }, 404)
+      t.noBackup = body.noBackup !== false
       save()
       return json(t)
     }
@@ -993,20 +1097,20 @@ textarea{flex:1;font:inherit;padding:8px;border-radius:8px;border:1px solid var(
 .lib .libadd{display:flex;flex-direction:column;align-items:center;justify-content:center;aspect-ratio:1;border:2px dashed var(--line);border-radius:50%;cursor:pointer;font-size:18px;line-height:1.1;color:var(--sub);text-align:center}.lib .libadd small{font-size:9px}.lib .libadd:hover{border-color:var(--acc)}
 #qt{display:flex;gap:8px;align-items:flex-start;padding:6px 12px;background:var(--card);border-top:1px solid var(--line);font-size:13px;color:var(--sub)}#qt[hidden]{display:none}#qt span{flex:1;min-width:0;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:pre-wrap;border-left:3px solid var(--acc);padding-left:8px}#qt button{padding:0 8px}
 .qb{font-size:13px;color:var(--sub);border-left:3px solid var(--acc);padding:2px 8px;margin:2px 0 6px;cursor:pointer;white-space:pre-wrap;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}.qb b{color:var(--ink);font-weight:600}
-#pend{display:flex;gap:8px;padding:8px 12px 0;overflow-x:auto;background:var(--card);border-top:1px solid var(--line)}#pend[hidden]{display:none}#pend .pf{position:relative;flex:none;width:72px;height:72px;border:1px solid var(--line);border-radius:8px;overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--sub);text-align:center;word-break:break-all;padding:2px}#pend .pf img{width:100%;height:100%;object-fit:cover}#pend .pf button{position:absolute;top:2px;right:2px;width:22px;height:22px;padding:0;border-radius:50%;line-height:20px;font-size:12px;background:rgba(0,0,0,.6);color:#fff;border:0}
+#pend{display:flex;gap:8px;padding:8px 12px 0;overflow-x:auto;background:var(--card);border-top:1px solid var(--line)}#pend[hidden]{display:none}#pend .pf img{cursor:zoom-in}#pv{position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.85);display:flex;align-items:center;justify-content:center;cursor:zoom-out}#pv[hidden]{display:none}#pv img{max-width:96vw;max-height:94vh;object-fit:contain;border-radius:4px;background:#fff}#pend .pf{position:relative;flex:none;width:72px;height:72px;border:1px solid var(--line);border-radius:8px;overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--sub);text-align:center;word-break:break-all;padding:2px}#pend .pf img{width:100%;height:100%;object-fit:cover}#pend .pf button{position:absolute;top:2px;right:2px;width:22px;height:22px;padding:0;border-radius:50%;line-height:20px;font-size:12px;background:rgba(0,0,0,.6);color:#fff;border:0}
 #qk{display:flex;gap:6px;padding:8px 10px 0;overflow-x:auto;background:var(--card);border-top:1px solid var(--line);scrollbar-width:none}#qk[hidden]{display:none}
 #qk button{flex:none;border-radius:999px;padding:5px 12px;font-size:14px;white-space:nowrap}#qk+form{border-top:none}
 #hm{display:contents}#more{display:none}header{position:relative}
 @media (max-width:720px){#more{display:inline-block;font-weight:700}#hm{display:none}header.menu #hm{display:flex;flex-direction:column;gap:4px;position:absolute;right:8px;top:100%;margin-top:4px;padding:6px;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.18);z-index:5;min-width:190px}
 header.menu #hm button{text-align:left;padding:8px 10px}header.menu #hm button::after{content:attr(data-lb);margin-left:10px}
-body:has(.wrap.open) #priv,body:has(.wrap:not(.open)) #icons,body:has(.wrap:not(.open)) #archl,body:has(.wrap.open) #exp,body:has(.wrap.open) #arch,body:has(.wrap.open) #keep,body:has(.wrap.open) #del{display:none}
+body:has(.wrap.open) #priv,body:has(.wrap:not(.open)) #icons,body:has(.wrap:not(.open)) #archl,body:has(.wrap.open) #exp,body:has(.wrap.open) #arch,body:has(.wrap.open) #keep,body:has(.wrap.open) #nobk,body:has(.wrap.open) #del{display:none}
 header button{padding:6px 8px}.wrap{grid-template-columns:1fr}.wrap.open #main{display:none}.wrap:not(.open) #list{display:none}}
 </style></head><body>
 <header><button id="back" title="一覧">☰</button><h1 id="title">${esc(APP_NAME)}</h1>
 <button id="more" title="メニュー">⋯</button><div id="hm"><button id="archl" data-lb="アーカイブも表示" title="アーカイブしたスレッドも一覧に出す">🗃</button><button id="pres" data-lb="プレゼンモード" title="プレゼンモード（アイコンを標準に戻し、PC 名・作業フォルダ・パスを隠す。この端末だけ）">🎭</button><button id="icons" data-lb="アイコン設定" title="ユーザーアイコンの設定">⚙</button>
-<button id="exp" data-lb="書き出し" hidden title="このスレッドを書き出す（Markdown でダウンロード）">💾</button><button id="arch" data-lb="アーカイブ" hidden>📦</button><button id="priv" data-lb="プライベート" hidden title="プライベートの切り替え（画面と、このスレッドの PC だけが読める）">👁</button><button id="keep" data-lb="削除禁止" hidden title="削除禁止（永久保存）の切り替え">🔓</button><button id="redit" data-lb="部屋の参加者" hidden title="部屋の参加者を変える">👥</button><button id="del" data-lb="削除" hidden title="このスレッドを削除">🗑</button></div></header>
+<button id="exp" data-lb="書き出し" hidden title="このスレッドを書き出す（Markdown でダウンロード）">💾</button><button id="arch" data-lb="アーカイブ" hidden>📦</button><button id="priv" data-lb="プライベート" hidden title="プライベートの切り替え（画面と、このスレッドの PC だけが読める）">👁</button><button id="keep" data-lb="削除禁止" hidden title="削除禁止（永久保存）の切り替え">🔓</button><button id="nobk" data-lb="添付のバックアップ" hidden title="添付のバックアップの切り替え">🗄</button><button id="redit" data-lb="部屋の参加者" hidden title="部屋の参加者を変える">👥</button><button id="del" data-lb="削除" hidden title="このスレッドを削除">🗑</button></div></header>
 <div class="wrap" id="wrap"><div id="list"></div><div id="main"><div id="msgs"></div>
-<div id="cmds" hidden></div><div id="qt" hidden></div><div id="qk" hidden></div><div id="pend" hidden></div><form id="f"><label class="att" id="attl" title="画像・ファイルを添付">📎<input type="file" id="file" multiple hidden></label><textarea id="txt" placeholder="このスレッドのセッションに送る (Ctrl+Enter)"></textarea><button class="pri">送信</button></form></div></div>
+<div id="cmds" hidden></div><div id="qt" hidden></div><div id="qk" hidden></div><div id="pend" hidden></div><div id="pv" hidden title="クリックか Esc で閉じる"><img alt=""></div><form id="f"><label class="att" id="attl" title="画像・ファイルを添付">📎<input type="file" id="file" multiple hidden></label><textarea id="txt" placeholder="このスレッドのセッションに送る (Ctrl+Enter)"></textarea><button class="pri">送信</button></form></div></div>
 <script>
 if(location.search)history.replaceState(null,'','/');
 let cmds=[],showArch=!!localStorage.getItem('showArch'),seq=0,threads=[],todos=[],msgs={},exp=new Set(),mainKey='',stick=true,sel=localStorage.getItem('sel')||'__todo',seen=JSON.parse(localStorage.getItem('seen')||'{}');
@@ -1093,14 +1197,14 @@ function render(scroll){
  '<div class="th '+(sel==='__bc'?'sel':'')+'" data-id="__bc"><div class="t">📣 一斉送信</div><div class="s">グループのセッションにまとめて送る</div></div>'+
  '<div class="th '+(sel==='__roomedit'&&!roomEdit.id?'sel':'')+'" data-id="__roomnew"><div class="t">💬 部屋を作る</div><div class="s">選んだセッションだけのチャット部屋（自宅と会社もまたげる）</div></div>'+
  list.map(t=>{const last=(msgs[t.id]||[]).slice(-1)[0],u=t.id===sel?0:unread(t.id);
-  return '<div class="th '+(t.id===sel?'sel':'')+(t.archived?' arch':'')+'" data-id="'+esc(t.id)+'"><div class="t"><span class="avw'+(t.online?'':' off')+'">'+av(t.room?tk(t.id,'__room'):tk(t.id,t.owner||'__system'),'sm')+(t.online?'<span class="dot on"></span>':'')+'</span>'+esc(t.title)+(t.archived?' <small>📦</small>':'')+(t.keep?' <small>🔒</small>':'')+(t.private?' <small>🕶</small>':'')+(u?' <span class="badge">'+u+'</span>':'')+'</div>'+(t.path&&!pres?'<div class="p">'+esc(t.path.split('/').slice(-3).join('/'))+'</div>':'')+'<div class="s">'+esc(t.host&&!pres?t.host+' · ':'')+esc(last?(plain(pm(last.text))||(last.meta&&last.meta.attach?'📄 '+(last.meta.name||'ファイル'):'📷 画像')).slice(0,60):'')+'</div></div>'}).join('');
+  return '<div class="th '+(t.id===sel?'sel':'')+(t.archived?' arch':'')+'" data-id="'+esc(t.id)+'"><div class="t"><span class="avw'+(t.online?'':' off')+'">'+av(t.room?tk(t.id,'__room'):tk(t.id,t.owner||'__system'),'sm')+(t.online?'<span class="dot on"></span>':'')+'</span>'+esc(t.title)+(t.archived?' <small>📦</small>':'')+(t.alert?' <small title="'+({login:'ログインが必要',limit:'使用量の上限',billing:'支払い・アカウント',error:'エラーで停止'}[t.alert]||'停止')+'">'+({login:'🔑',limit:'⏳',billing:'💳'}[t.alert]||'⚠')+'</small>':'')+(t.keep?' <small>🔒</small>':'')+(t.private?' <small>🕶</small>':'')+(u?' <span class="badge">'+u+'</span>':'')+'</div>'+(t.path&&!pres?'<div class="p">'+esc(t.path.split('/').slice(-3).join('/'))+'</div>':'')+'<div class="s">'+esc(t.host&&!pres?t.host+' · ':'')+esc(last?(plain(pm(last.text))||(last.meta&&last.meta.attach?'📄 '+(last.meta.name||'ファイル'):'📷 画像')).slice(0,60):'')+'</div></div>'}).join('');
  $('#icons').classList.toggle('pri',sel==='__icons');const tr=threads.find(x=>x.id===sel&&x.room);
  $('#f').hidden=sel==='__wait'||sel==='__icons'||sel==='__anchors'||sel==='__roomedit'||(sel==='__bc'&&!!bcEdit);$('#attl').style.display=sel==='__bc'||tr?'none':'';
  // 定型文ボタン: スレッドを開いているときだけ出す
  const qh=quick.map((q,i)=>'<button data-q="'+i+'">'+esc(q)+'</button>').join('')+'<button data-qedit="1" title="定型文を編集">✏</button>';
  $('#qk').hidden=sel.startsWith('__')||!threads.some(x=>x.id===sel);if($('#qk').dataset.h!==qh){$('#qk').innerHTML=qh;$('#qk').dataset.h=qh}
  const t=threads.find(x=>x.id===sel);$('#title').textContent=sel==='__wait'?'待ち':sel==='__todo'?'自分のタスク':sel==='__icons'?'ユーザーアイコン':sel==='__anchors'?'アンカー':sel==='__bc'?'一斉送信':sel==='__roomedit'?(roomEdit.id?'部屋の参加者':'部屋を作る'):t?t.title+(t.online?'（接続中）':''):'${esc(APP_NAME)}';
- $('#exp').hidden=$('#arch').hidden=$('#priv').hidden=$('#keep').hidden=$('#del').hidden=!t;if(t){$('#priv').textContent=t.private?'🕶':'👁';$('#priv').classList.toggle('pri',!!t.private);$('#arch').textContent=t.archived?'📤':'📦';$('#arch').title=t.archived?'アーカイブから戻す':'アーカイブ';$('#keep').textContent=t.keep?'🔒':'🔓';$('#keep').classList.toggle('pri',!!t.keep);$('#del').disabled=!!t.keep;$('#del').style.opacity=t.keep?.35:1}
+ $('#exp').hidden=$('#arch').hidden=$('#priv').hidden=$('#keep').hidden=$('#nobk').hidden=$('#del').hidden=!t;if(t){$('#nobk').textContent=t.noBackup?'🚫':'🗄';$('#nobk').title=t.noBackup?'添付をバックアップしていません（押すとバックアップする）':'添付をバックアップしています（押すとしない）';$('#nobk').classList.toggle('pri',!!t.noBackup);$('#priv').textContent=t.private?'🕶':'👁';$('#priv').classList.toggle('pri',!!t.private);$('#arch').textContent=t.archived?'📤':'📦';$('#arch').title=t.archived?'アーカイブから戻す':'アーカイブ';$('#keep').textContent=t.keep?'🔒':'🔓';$('#keep').classList.toggle('pri',!!t.keep);$('#del').disabled=!!t.keep;$('#del').style.opacity=t.keep?.35:1}
  $('#redit').hidden=!tr;if(tr)$('#priv').hidden=true;
  $('#txt').placeholder=sel==='__todo'?'タスクを追加 (Ctrl+Enter)':sel==='__bc'?'選んだグループの接続中のセッションに送る (Ctrl+Enter)':tr?'部屋の参加者全員に送る (Ctrl+Enter)':'このスレッドのセッションに送る (Ctrl+Enter)';
  // 表示内容が変わっていなければ投稿欄は描き直さない (画像の再読み込みで画面が動くのを防ぐ)
@@ -1111,7 +1215,7 @@ function render(scroll){
  if(sel==='__roomedit'){renderRoomEdit();return}
  if(sel==='__wait'){const now=Date.now();$('#msgs').innerHTML=(waits.length?'<div class="empty" style="padding:6px 0 10px;text-align:left">古い順です。押すとその投稿へ飛びます。返事をすると自動で消えます（✓ で手動でも消せます）。📌 は投稿の 🙋 で手で入れたもの（✓ で消すまで残ります）、❓ はセッションの最後の投稿が質問で終わっていて 10 分返事が無いものです。10分以上たったものは ⏰ が付きます。</div>':'<div class="empty">待っているものはありません 🎉</div>')+
   waits.slice().sort((a,b)=>a.seq-b.seq).map(w=>{const th=threads.find(x=>x.id===w.thread),mi=Math.floor((now-w.ts)/60000),old=mi>=10;
-   return '<div class="an'+(old?' old':'')+'" data-wjump="'+w.seq+'"><div class="at"><span>'+(w.kind==='perm'?'🔐 承認':w.kind==='pin'?'📌 手で追加':w.kind==='auto'?'❓ 質問かも':'🙋 お願い')+' · '+esc(th?th.title:w.thread)+'</span><button data-wdone="'+w.seq+'" title="待ちから消す">✓</button></div>'+
+   return '<div class="an'+(old?' old':'')+'" data-wjump="'+w.seq+'"><div class="at"><span>'+(w.kind==='alert'?'🚨 止まっています':w.kind==='perm'?'🔐 承認':w.kind==='pin'?'📌 手で追加':w.kind==='auto'?'❓ 質問かも':'🙋 お願い')+' · '+esc(th?th.title:w.thread)+'</span><button data-wdone="'+w.seq+'" title="待ちから消す">✓</button></div>'+
     '<div class="ah">'+fmt(w.ts)+(old?' · ⏰ '+(mi>=60?Math.floor(mi/60)+'時間':mi+'分')+'待ち':'')+'</div><div class="ax">'+esc(plain(pm(w.text)))+'</div></div>'}).join('');
   if(scroll)$('#msgs').scrollTop=0;return}
  if(sel==='__anchors'){$('#msgs').innerHTML=(anchors.length?'':'<div class="empty">アンカーはまだありません。投稿の 🔖 を押すと付けられます</div>')+
@@ -1241,6 +1345,9 @@ $('#priv').onclick=async()=>{const t=threads.find(x=>x.id===sel);if(!t)return;
 $('#keep').onclick=async()=>{const t=threads.find(x=>x.id===sel);if(!t)return;
  if(t.keep&&!confirm('「'+t.title+'」の削除禁止を外します。\\nアーカイブ中なら、'+'30日後の自動削除の対象に戻ります。'))return;
  await api('/api/threads/'+encodeURIComponent(sel)+'/keep',{method:'POST',body:JSON.stringify({keep:!t.keep})});t.keep=!t.keep;render()};
+$('#nobk').onclick=async()=>{const t=threads.find(x=>x.id===sel);if(!t)return;
+ if(!t.noBackup&&!confirm('「'+t.title+'」の添付を、これからはバックアップしません。\\nすでにバックアップ済みの添付はそのまま残ります。'))return;
+ await api('/api/threads/'+encodeURIComponent(sel)+'/nobackup',{method:'POST',body:JSON.stringify({noBackup:!t.noBackup})});t.noBackup=!t.noBackup;render()};
 $('#del').onclick=async()=>{const t=threads.find(x=>x.id===sel);if(!t||t.keep)return;
  if(!confirm('「'+t.title+'」を削除します。\\n'+(pres?'':(t.path||''))+'\\n\\n書き込みと添付画像も消え、元に戻せません。'+(t.online?'\\n（このセッションは接続中です。次に書き込むと新しいスレッドとして作り直されます）':'')))return;
  await api('/api/threads/'+encodeURIComponent(sel)+'/delete',{method:'POST',body:'{}'});delete msgs[sel];sel='__todo';localStorage.setItem('sel',sel);mainKey='';$('#wrap').classList.add('open');await poll();render(true)};
@@ -1330,8 +1437,10 @@ $('#msgs').onchange=async e=>{const mem=e.target.dataset.mem;
 let pend=[];
 function showPend(){const b=$('#pend');b.hidden=!pend.length;
  b.innerHTML=pend.map((p,i)=>'<div class="pf">'+(p.url?'<img src="'+p.url+'">':'📄<br>'+esc(p.f.name||'ファイル'))+'<button type="button" data-unpend="'+i+'" title="外す">✕</button></div>').join('')}
+$('#pv').onclick=()=>{$('#pv').hidden=true;$('#pv img').removeAttribute('src')};
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#pv').hidden)$('#pv').onclick()});
 function clearPend(){for(const p of pend)if(p.url)URL.revokeObjectURL(p.url);pend=[];showPend()}
-$('#pend').onclick=e=>{const i=e.target.dataset.unpend;if(i===undefined)return;const p=pend.splice(Number(i),1)[0];if(p&&p.url)URL.revokeObjectURL(p.url);showPend()};
+$('#pend').onclick=e=>{if(e.target.tagName==='IMG'){$('#pv img').src=e.target.src;$('#pv').hidden=false;return}const i=e.target.dataset.unpend;if(i===undefined)return;const p=pend.splice(Number(i),1)[0];if(p&&p.url)URL.revokeObjectURL(p.url);showPend()};
 function upload(files){files=[...files];if(!files.length||sel==='__wait'||sel==='__icons'||sel==='__anchors'||sel==='__bc')return;
  if(sel==='__todo'){alert('ファイルはスレッドに送れます（タスクには添付できません）');return}
  if(files.some(f=>f.size>50*1048576)){alert('50MB より大きいファイルは送れません');return}

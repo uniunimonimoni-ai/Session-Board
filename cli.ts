@@ -5,7 +5,8 @@
 // 以下の claude-board は「~/.claude-board/bun.exe ~/.claude-board/claude-board.js」のこと
 //
 //   claude-board channel              … Claude Code が MCP サーバーとして起動する (setup で登録)
-//   claude-board hook                 … Stop / Notification の hooks から呼ばれる (setup で登録)
+//   claude-board hook                 … Stop / StopFailure / Notification の hooks から呼ばれる (setup で登録)
+//   claude-board hooks                … ~/.claude/settings.json の hooks だけを入れ直す (新しいイベントを足したとき)
 //   claude-board run [@ラベル] [claude の引数…]
 //                                     … Channel を有効にして claude を起動する (cb.cmd から呼ぶ)
 //   claude-board runner               … コマンドの実行係。~/.claude-board/commands.json のものだけを実行する
@@ -68,7 +69,7 @@ export function mergeSettings(p = join(homedir(), '.claude', 'settings.json')) {
   const hook = { type: 'command', command: fwd(BUN), args: [fwd(JS), 'hook'], timeout: 10 }
   const isOurs = (h: any) => String(h.command ?? '').includes('claude-board') || (h.args ?? []).some((a: any) => String(a).includes('claude-board'))
   s.hooks ??= {}
-  for (const ev of ['Stop', 'Notification']) {
+  for (const ev of ['Stop', 'StopFailure', 'Notification']) {
     const groups = (s.hooks[ev] ?? []) as any[]
     const kept = groups
       .map(g => ({ ...g, hooks: (g.hooks ?? []).filter((h: any) => !isOurs(h)) }))
@@ -159,6 +160,7 @@ if (import.meta.main) {
       case 'run': await run(rest); break
       case 'runner': await runRunner(); break
       case 'setup': await setup(); break
+      case 'hooks': console.log(`hooks を入れ直しました: ${mergeSettings()}`); break
       case 'check': await check(); break
       default:
         console.log('claude-board channel | hook | run [@ラベル] [引数…] | runner | setup --name <呼び名> [--url <URL>] | check')

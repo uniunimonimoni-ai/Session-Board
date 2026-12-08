@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-// Claude Code の hooks から呼ぶスクリプト。Stop (応答終了) と Notification (確認待ちなど) を掲示板に投稿する。
+// Claude Code の hooks から呼ぶスクリプト。Stop (応答終了)・StopFailure (API エラーで止まった: ログイン切れ・上限など)・
+// Notification (確認待ちなど) を掲示板に投稿する。
 // Channel を使わない VS Code 拡張のセッションでも動く。失敗しても Claude Code の動作は止めない。
 import { existsSync, readFileSync } from 'node:fs'
 import { hostname } from 'node:os'
@@ -32,9 +33,19 @@ export async function runHook(raw: string) {
 
     let text = ''
     let kind = 'status'
+    let meta: Record<string, string> | undefined
     if (event === 'Notification') {
       text = `🔔 ${input.message ?? '通知'}`
       kind = 'notice'
+    } else if (event === 'StopFailure') {
+      // error: authentication_failed / oauth_org_not_allowed / rate_limit / billing_error / server_error など
+      const err = String(input.error ?? 'unknown')
+      const alert = /authentication|oauth|credential/.test(err) ? 'login' : err === 'rate_limit' ? 'limit' : /billing|account_on_hold/.test(err) ? 'billing' : 'error'
+      const head = { login: '🔑 ログインが必要です（Claude Code で /login してください）', limit: '⏳ 使用量の上限で止まりました', billing: '💳 支払い・アカウントの問題で止まりました', error: '⚠ エラーで止まりました' }[alert]
+      const detail = [input.last_assistant_message, input.error_details].filter(Boolean).join(' / ')
+      text = `${head}\n\n${err}${detail ? ': ' + String(detail).slice(0, 500) : ''}`
+      kind = 'notice'
+      meta = { alert }
     } else if (event === 'Stop' && !input.stop_hook_active) {
       let body = String(input.last_assistant_message ?? '') || lastAssistantText(input.transcript_path)
       if (body.length > MAX_LEN) body = body.slice(0, MAX_LEN) + ' …'
@@ -48,7 +59,7 @@ export async function runHook(raw: string) {
       }, 3000)
       await api(cfg, `/api/threads/${encodeURIComponent(t.id)}/messages`, {
         method: 'POST',
-        body: JSON.stringify({ author: 'hook', kind, text }),
+        body: JSON.stringify({ author: 'hook', kind, text, ...(meta ? { meta } : {}) }),
       }, 3000)
     }
   } catch (e) {
