@@ -71,6 +71,7 @@ copy config.example.json config.json
 | `token`・`legacyToken` | 空のままでよい（古い版からの移行用。`legacyToken` を空にすると古い共有 token は使えない） |
 | `title` | 画面に出る名前 |
 | `backupDir` | 書くと 1 日 1 回 `data` を zip にしてここに置く（別のディスクがおすすめ。zip には token も入ります）。添付（`data\uploads`）は zip に入れず、1 時間ごとに `<backupDir>\uploads` へ新しいものだけコピーします。スレッドの 🗄 を 🚫 にすると、そのスレッドの添付はコピーしません |
+| `voicevox` | 読み上げ（🔊）に使う VOICEVOX エンジンの URL（既定 `http://127.0.0.1:50021`）。サーバーの PC で VOICEVOX（アプリかエンジンだけ）を動かしておくと、その声で読みます。動いていなければブラウザの声で読みます。エンジンはサーバーの PC の中だけで使い、外には公開しないでください |
 
 起動して、ブラウザで開きます。
 

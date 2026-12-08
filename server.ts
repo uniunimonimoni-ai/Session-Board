@@ -52,7 +52,9 @@ type Todo = { id: number; text: string; done: boolean; thread?: string; created:
 // アンカー: 投稿 (seq) への目印。元の投稿が消えても分かるよう、スレッド名と本文の抜粋も持つ
 type Anchor = { id: number; seq: number; thread: string; threadTitle: string; title: string; excerpt: string; ts: number; created: number }
 // avatars: ユーザーアイコン。キーはマシン名、あなたは '__user'。値は data/avatars/ の画像のファイル名
-type State = { seq: number; todoSeq: number; threads: Record<string, Thread>; messages: Msg[]; todos: Todo[]; avatars: Record<string, string>; presAvatars: Record<string, string>; anchors: Anchor[]; anchorSeq: number; quick: string[]; groups: Group[]; broadcasts: Broadcast[]; bcSeq: number; waitDone: number[]; waitAdd: number[] }
+type State = { seq: number; todoSeq: number; threads: Record<string, Thread>; messages: Msg[]; todos: Todo[]; avatars: Record<string, string>; presAvatars: Record<string, string>; anchors: Anchor[]; anchorSeq: number; quick: string[]; groups: Group[]; broadcasts: Broadcast[]; bcSeq: number; waitDone: number[]; waitAdd: number[]; ttsCfg: TtsCfg }
+// 読み上げの設定 (画面の「おしゃべりの設定」): カッコの扱いと、読み方の置き換え (全端末共通)
+type TtsCfg = { paren: 'drop' | 'strip' | 'keep'; abc: boolean; words: { from: string; to: string }[] }
 // 一斉送信のグループ (画面で作る)。members は 'm:<マシン名>' か 't:<スレッドID>'
 type Group = { id: string; name: string; members: string[] }
 // 一斉送信の記録。sent は届けた先 (書き込みの seq つき)、missed は未接続で届かなかった先
@@ -60,7 +62,8 @@ type Broadcast = { id: number; ts: number; group: string; groupName: string; tex
 // quick: 定型文ボタン (画面の入力欄の上に並ぶ。押すとそのまま送る)
 
 let state: State = { seq: 0, todoSeq: 0, threads: {}, messages: [], todos: [], avatars: {}, presAvatars: {}, anchors: [], anchorSeq: 0,
-  quick: ['お願いします', 'OKです', 'ちょっと待って', '進めて', 'ありがとう'], groups: [], broadcasts: [], bcSeq: 0, waitDone: [], waitAdd: [] }
+  quick: ['お願いします', 'OKです', 'ちょっと待って', '進めて', 'ありがとう'], groups: [], broadcasts: [], bcSeq: 0, waitDone: [], waitAdd: [],
+  ttsCfg: { paren: 'drop', abc: true, words: [{ from: 'Claude', to: 'クロード' }, { from: 'VOICEVOX', to: 'ボイスボックス' }, { from: 'iPhone', to: 'アイフォン' }] } }
 // 書き込みが変わったスレッド (保存のとき、そのスレッドのファイルだけ書き直す) と、ファイルを消すスレッド
 const dirtyThreads = new Set<string>()
 const goneThreads = new Set<string>()
@@ -165,6 +168,8 @@ setInterval(autoTidy, 3_600_000)
 // 自動バックアップ: 1日1回、data フォルダ (添付を除く) と config.json を zip にして backupDir に置き、backupKeepDays より古いものを消す。
 // 既定は止めてある (backupDir に別のディスクのフォルダを書くと動く)・30日。失敗は server.log に残して続ける
 const BACKUP_DIR = cfg.backupDir ?? ''
+// 読み上げに使う VOICEVOX エンジン (このサーバーの PC で動かす。外には公開しない)
+const VOICEVOX = (cfg.voicevox ?? 'http://127.0.0.1:50021').replace(/\/$/, '')
 const BACKUP_KEEP_DAYS = Number(cfg.backupKeepDays ?? 30)
 const ymd = (d = new Date()) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
 let backupFailedDay = ''
@@ -660,7 +665,65 @@ Bun.serve({
       return json({ seq: state.seq, role: w.role, threads: threadsView(w), todos: state.todos, messages: msgs, commands: isUser ? commandsView() : [],
         avatars: state.avatars, machines: isUser ? Object.keys(MACHINES) : [], anchors: isUser ? state.anchors : [], quick: isUser ? state.quick : [], avatarLib: isUser ? avatarLib() : [], presAvatars: isUser ? state.presAvatars : {},
         groups: isUser ? state.groups : [], mgroups: isUser ? Object.fromEntries(Object.keys(MACHINES).map(n => [n, groupOf(n)])) : {},
-        broadcasts: isUser ? state.broadcasts : [], waits: isUser ? waitsView() : [] })
+        broadcasts: isUser ? state.broadcasts : [], waits: isUser ? waitsView() : [], ttsCfg: isUser ? state.ttsCfg : null })
+    }
+
+    // 読み上げ (画面からだけ): このサーバーの PC の VOICEVOX エンジンに音声を作らせて返す。
+    // GET /api/tts/speakers → { ok, speakers:[{id,name,style}] } (エンジンが動いていなければ ok:false で、画面はブラウザの声を使う)
+    // POST /api/tts { text, speaker } → audio/wav
+    if (req.method === 'POST' && p === '/api/tts/config') {
+      if (!isUser) return forbidden()
+      const b = body as Partial<TtsCfg>
+      const paren = b.paren === 'strip' || b.paren === 'keep' ? b.paren : 'drop'
+      const words = (Array.isArray(b.words) ? b.words : []).map(w => ({ from: String(w?.from ?? '').trim().slice(0, 100), to: String(w?.to ?? '').trim().slice(0, 200) })).filter(w => w.from).slice(0, 500)
+      state.ttsCfg = { paren, abc: b.abc !== false, words }
+      save()
+      return json({ ttsCfg: state.ttsCfg })
+    }
+    // アクセント辞書 (VOICEVOX のユーザー辞書をそのまま使う。エンジン側に保存され、全端末で効く)
+    // GET → { ok, words:[{uuid,surface,pronunciation,accent_type}] } / POST { uuid?, surface, pronunciation, accent_type } / POST /delete { uuid }
+    if (p === '/api/tts/dict' || p === '/api/tts/dict/delete') {
+      if (!isUser) return forbidden()
+      try {
+        if (req.method === 'GET') {
+          const d = (await (await fetch(VOICEVOX + '/user_dict', { signal: AbortSignal.timeout(3000) })).json()) as Record<string, { surface: string; pronunciation: string; accent_type: number }>
+          return json({ ok: true, words: Object.entries(d).map(([uuid, w]) => ({ uuid, surface: w.surface, pronunciation: w.pronunciation, accent_type: w.accent_type })) })
+        }
+        const b = body as { uuid?: string; surface?: string; pronunciation?: string; accent_type?: number }
+        const uuid = /^[0-9a-f-]{36}$/i.test(String(b.uuid ?? '')) ? String(b.uuid) : ''
+        if (p === '/api/tts/dict/delete') {
+          if (!uuid) return json({ error: 'uuid' }, 400)
+          const r = await fetch(`${VOICEVOX}/user_dict_word/${uuid}`, { method: 'DELETE', signal: AbortSignal.timeout(5000) })
+          return r.ok ? json({ ok: true }) : json({ error: await r.text() }, 502)
+        }
+        const q = new URLSearchParams({ surface: String(b.surface ?? '').slice(0, 50), pronunciation: String(b.pronunciation ?? '').slice(0, 100), accent_type: String(Number(b.accent_type) | 0) })
+        const r = await fetch(`${VOICEVOX}/user_dict_word${uuid ? '/' + uuid : ''}?${q}`, { method: uuid ? 'PUT' : 'POST', signal: AbortSignal.timeout(5000) })
+        return r.ok ? json({ ok: true }) : json({ error: await r.text() }, 400)
+      } catch (e) {
+        return json({ ok: false, error: (e as Error).message }, req.method === 'GET' ? 200 : 502)
+      }
+    }
+    if (p === '/api/tts/speakers' || p === '/api/tts') {
+      if (!isUser) return forbidden()
+      try {
+        if (req.method === 'GET') {
+          const r = await fetch(VOICEVOX + '/speakers', { signal: AbortSignal.timeout(2000) })
+          const sp = (await r.json()) as { name: string; styles: { id: number; name: string }[] }[]
+          return json({ ok: true, speakers: sp.flatMap(s => s.styles.map(st => ({ id: st.id, name: s.name, style: st.name }))) })
+        }
+        const b = body as { text?: string; speaker?: number; speed?: number }
+        const text = String(b.text ?? '').slice(0, 1000), sp = Number(b.speaker ?? 3) | 0
+        if (!text.trim()) return json({ error: 'empty' }, 400)
+        const q = await fetch(`${VOICEVOX}/audio_query?speaker=${sp}&text=${encodeURIComponent(text)}`, { method: 'POST', signal: AbortSignal.timeout(20000) })
+        if (!q.ok) return json({ error: 'query ' + q.status }, 502)
+        const aq = await q.json() as Record<string, unknown>
+        aq.speedScale = Math.min(2, Math.max(0.5, Number(b.speed) || 1)) // 話す速さ (画面の選択欄)
+        const s = await fetch(`${VOICEVOX}/synthesis?speaker=${sp}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(aq), signal: AbortSignal.timeout(60000) })
+        if (!s.ok) return json({ error: 'synthesis ' + s.status }, 502)
+        return new Response(await s.arrayBuffer(), { headers: { 'content-type': 'audio/wav', 'cache-control': 'no-store' } })
+      } catch (e) {
+        return req.method === 'GET' ? json({ ok: false }) : json({ error: (e as Error).message }, 502)
+      }
     }
 
     // チャット部屋を作る・直す (画面からだけ): { id?, name, members }。消すのは普通のスレッドと同じ /delete
@@ -1100,15 +1163,15 @@ textarea{flex:1;font:inherit;padding:8px;border-radius:8px;border:1px solid var(
 #pend{display:flex;gap:8px;padding:8px 12px 0;overflow-x:auto;background:var(--card);border-top:1px solid var(--line)}#pend[hidden]{display:none}#pend .pf img{cursor:zoom-in}#pv{position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.85);display:flex;align-items:center;justify-content:center;cursor:zoom-out}#pv[hidden]{display:none}#pv img{max-width:96vw;max-height:94vh;object-fit:contain;border-radius:4px;background:#fff}#pend .pf{position:relative;flex:none;width:72px;height:72px;border:1px solid var(--line);border-radius:8px;overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--sub);text-align:center;word-break:break-all;padding:2px}#pend .pf img{width:100%;height:100%;object-fit:cover}#pend .pf button{position:absolute;top:2px;right:2px;width:22px;height:22px;padding:0;border-radius:50%;line-height:20px;font-size:12px;background:rgba(0,0,0,.6);color:#fff;border:0}
 #qk{display:flex;gap:6px;padding:8px 10px 0;overflow-x:auto;background:var(--card);border-top:1px solid var(--line);scrollbar-width:none}#qk[hidden]{display:none}
 #qk button{flex:none;border-radius:999px;padding:5px 12px;font-size:14px;white-space:nowrap}#qk+form{border-top:none}
-#hm{display:contents}#more{display:none}header{position:relative}
+#hm{display:contents}#more{display:none}header{position:relative}#ttsv,#ttss{font-size:12px;max-width:200px;padding:4px}
 @media (max-width:720px){#more{display:inline-block;font-weight:700}#hm{display:none}header.menu #hm{display:flex;flex-direction:column;gap:4px;position:absolute;right:8px;top:100%;margin-top:4px;padding:6px;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.18);z-index:5;min-width:190px}
 header.menu #hm button{text-align:left;padding:8px 10px}header.menu #hm button::after{content:attr(data-lb);margin-left:10px}
-body:has(.wrap.open) #priv,body:has(.wrap:not(.open)) #icons,body:has(.wrap:not(.open)) #archl,body:has(.wrap.open) #exp,body:has(.wrap.open) #arch,body:has(.wrap.open) #keep,body:has(.wrap.open) #nobk,body:has(.wrap.open) #del{display:none}
+body:has(.wrap.open) #priv,body:has(.wrap:not(.open)) #icons,body:has(.wrap:not(.open)) #yomi,body:has(.wrap:not(.open)) #archl,body:has(.wrap.open) #exp,body:has(.wrap.open) #arch,body:has(.wrap.open) #keep,body:has(.wrap.open) #nobk,body:has(.wrap.open) #ttst,body:has(.wrap.open) #del{display:none}
 header button{padding:6px 8px}.wrap{grid-template-columns:1fr}.wrap.open #main{display:none}.wrap:not(.open) #list{display:none}}
 </style></head><body>
 <header><button id="back" title="一覧">☰</button><h1 id="title">${esc(APP_NAME)}</h1>
-<button id="more" title="メニュー">⋯</button><div id="hm"><button id="archl" data-lb="アーカイブも表示" title="アーカイブしたスレッドも一覧に出す">🗃</button><button id="pres" data-lb="プレゼンモード" title="プレゼンモード（アイコンを標準に戻し、PC 名・作業フォルダ・パスを隠す。この端末だけ）">🎭</button><button id="icons" data-lb="アイコン設定" title="ユーザーアイコンの設定">⚙</button>
-<button id="exp" data-lb="書き出し" hidden title="このスレッドを書き出す（Markdown でダウンロード）">💾</button><button id="arch" data-lb="アーカイブ" hidden>📦</button><button id="priv" data-lb="プライベート" hidden title="プライベートの切り替え（画面と、このスレッドの PC だけが読める）">👁</button><button id="keep" data-lb="削除禁止" hidden title="削除禁止（永久保存）の切り替え">🔓</button><button id="nobk" data-lb="添付のバックアップ" hidden title="添付のバックアップの切り替え">🗄</button><button id="redit" data-lb="部屋の参加者" hidden title="部屋の参加者を変える">👥</button><button id="del" data-lb="削除" hidden title="このスレッドを削除">🗑</button></div></header>
+<button id="more" title="メニュー">⋯</button><div id="hm"><button id="archl" data-lb="アーカイブも表示" title="アーカイブしたスレッドも一覧に出す">🗃</button><button id="pres" data-lb="プレゼンモード" title="プレゼンモード（アイコンを標準に戻し、PC 名・作業フォルダ・パスを隠す。この端末だけ）">🎭</button><button id="icons" data-lb="アイコン設定" title="ユーザーアイコンの設定">⚙</button><button id="yomi" data-lb="読み上げの設定" title="読み上げの設定（カッコの扱い・読み方の置き換え）">📖</button><button id="tts" data-lb="読み上げ" title="読み上げ（オンのあいだ、開いているスレッドの Claude の新しい返事を声で読む。この端末だけ）">🔈</button><select id="ttsv" hidden title="読み上げの声（VOICEVOX）"></select><select id="ttss" hidden title="読み上げの速さ"><option value="0.8">速さ 0.8</option><option value="0.9">速さ 0.9</option><option value="1">速さ 1.0</option><option value="1.1">速さ 1.1</option><option value="1.2">速さ 1.2</option><option value="1.3">速さ 1.3</option><option value="1.4">速さ 1.4</option><option value="1.5">速さ 1.5</option><option value="1.6">速さ 1.6</option><option value="1.7">速さ 1.7</option><option value="1.8">速さ 1.8</option><option value="1.9">速さ 1.9</option><option value="2">速さ 2.0</option></select>
+<button id="exp" data-lb="書き出し" hidden title="このスレッドを書き出す（Markdown でダウンロード）">💾</button><button id="arch" data-lb="アーカイブ" hidden>📦</button><button id="priv" data-lb="プライベート" hidden title="プライベートの切り替え（画面と、このスレッドの PC だけが読める）">👁</button><button id="keep" data-lb="削除禁止" hidden title="削除禁止（永久保存）の切り替え">🔓</button><button id="nobk" data-lb="添付のバックアップ" hidden title="添付のバックアップの切り替え">🗄</button><button id="redit" data-lb="部屋の参加者" hidden title="部屋の参加者を変える">👥</button><button id="ttst" data-lb="このスレッドを読み上げる" hidden>🤐</button><button id="del" data-lb="削除" hidden title="このスレッドを削除">🗑</button></div></header>
 <div class="wrap" id="wrap"><div id="list"></div><div id="main"><div id="msgs"></div>
 <div id="cmds" hidden></div><div id="qt" hidden></div><div id="qk" hidden></div><div id="pend" hidden></div><div id="pv" hidden title="クリックか Esc で閉じる"><img alt=""></div><form id="f"><label class="att" id="attl" title="画像・ファイルを添付">📎<input type="file" id="file" multiple hidden></label><textarea id="txt" placeholder="このスレッドのセッションに送る (Ctrl+Enter)"></textarea><button class="pri">送信</button></form></div></div>
 <script>
@@ -1161,11 +1224,12 @@ function avName(m,k){if(m.meta&&m.meta.room_from)return nm(k)+(m.meta.room_from_
 async function api(p,o={}){const r=await fetch(p,{...o,headers:{'content-type':'application/json'}});if(!r.ok)throw new Error(r.status);return r.json()}
 // 定期取得と送信後の取得が重なると同じ書き込みを2回足してしまうので、取得は1本ずつにし、seq で重複も除く
 let pq=Promise.resolve(),busy=0;function poll(){busy++;return pq=pq.then(poll1).finally(()=>busy--)}
-async function poll1(){try{const s=await api('/api/state?after='+seq);if(s.seq<seq)return;seq=s.seq;threads=s.threads;todos=s.todos;cmds=s.commands||[];avatars=s.avatars||{};presAv=s.presAvatars||{};machines=s.machines||[];anchors=s.anchors||[];quick=s.quick||[];avatarLib=s.avatarLib||[];groups=s.groups||[];mgroups=s.mgroups||{};broadcasts=s.broadcasts||[];waits=s.waits||[];showCmds();
+async function poll1(){try{const s=await api('/api/state?after='+seq);if(s.seq<seq)return;seq=s.seq;threads=s.threads;todos=s.todos;cmds=s.commands||[];avatars=s.avatars||{};presAv=s.presAvatars||{};machines=s.machines||[];anchors=s.anchors||[];quick=s.quick||[];avatarLib=s.avatarLib||[];groups=s.groups||[];mgroups=s.mgroups||{};broadcasts=s.broadcasts||[];waits=s.waits||[];if(s.ttsCfg)ttsCfg=s.ttsCfg;showCmds();
  // 消されたスレッドの書き込みは手元からも消す (同じ ID で作り直されたときは、作り直す前の分を落とす)
  const live={};for(const t of threads)live[t.id]=t.created;
  for(const id in msgs){if(!(id in live))delete msgs[id];else msgs[id]=msgs[id].filter(m=>m.ts>=live[id])}
- for(const m of s.messages){const a=(msgs[m.thread]=msgs[m.thread]||[]);if(!a.length||a[a.length-1].seq<m.seq)a.push(m)}render(s.messages.some(m=>m.thread===sel))}catch(e){}}
+ for(const m of s.messages){const a=(msgs[m.thread]=msgs[m.thread]||[]);if(!a.length||a[a.length-1].seq<m.seq)a.push(m)}render(s.messages.some(m=>m.thread===sel));
+ if(ttsFrom===Infinity)ttsFrom=seq;else ttsFeed(s.messages)}catch(e){}}
 // 小さな Markdown 表示 (コードブロック・インラインコード・太字・見出し・箇条書き・リンク)。必ず esc してから変換する。
 // http(s) 以外のリンク (#terminal/… やファイル名など Claude アプリ内でしか意味のないもの) はリンクにせず文字だけ残す
 function md(s){const B=[],ph=h=>{B.push(h);return '\\u0000'+(B.length-1)+'\\u0000'};s=esc(s);
@@ -1197,18 +1261,18 @@ function render(scroll){
  '<div class="th '+(sel==='__bc'?'sel':'')+'" data-id="__bc"><div class="t">📣 一斉送信</div><div class="s">グループのセッションにまとめて送る</div></div>'+
  '<div class="th '+(sel==='__roomedit'&&!roomEdit.id?'sel':'')+'" data-id="__roomnew"><div class="t">💬 部屋を作る</div><div class="s">選んだセッションだけのチャット部屋（自宅と会社もまたげる）</div></div>'+
  list.map(t=>{const last=(msgs[t.id]||[]).slice(-1)[0],u=t.id===sel?0:unread(t.id);
-  return '<div class="th '+(t.id===sel?'sel':'')+(t.archived?' arch':'')+'" data-id="'+esc(t.id)+'"><div class="t"><span class="avw'+(t.online?'':' off')+'">'+av(t.room?tk(t.id,'__room'):tk(t.id,t.owner||'__system'),'sm')+(t.online?'<span class="dot on"></span>':'')+'</span>'+esc(t.title)+(t.archived?' <small>📦</small>':'')+(t.alert?' <small title="'+({login:'ログインが必要',limit:'使用量の上限',billing:'支払い・アカウント',error:'エラーで停止'}[t.alert]||'停止')+'">'+({login:'🔑',limit:'⏳',billing:'💳'}[t.alert]||'⚠')+'</small>':'')+(t.keep?' <small>🔒</small>':'')+(t.private?' <small>🕶</small>':'')+(u?' <span class="badge">'+u+'</span>':'')+'</div>'+(t.path&&!pres?'<div class="p">'+esc(t.path.split('/').slice(-3).join('/'))+'</div>':'')+'<div class="s">'+esc(t.host&&!pres?t.host+' · ':'')+esc(last?(plain(pm(last.text))||(last.meta&&last.meta.attach?'📄 '+(last.meta.name||'ファイル'):'📷 画像')).slice(0,60):'')+'</div></div>'}).join('');
- $('#icons').classList.toggle('pri',sel==='__icons');const tr=threads.find(x=>x.id===sel&&x.room);
- $('#f').hidden=sel==='__wait'||sel==='__icons'||sel==='__anchors'||sel==='__roomedit'||(sel==='__bc'&&!!bcEdit);$('#attl').style.display=sel==='__bc'||tr?'none':'';
+  return '<div class="th '+(t.id===sel?'sel':'')+(t.archived?' arch':'')+'" data-id="'+esc(t.id)+'"><div class="t"><span class="avw'+(t.online?'':' off')+'">'+av(t.room?tk(t.id,'__room'):tk(t.id,t.owner||'__system'),'sm')+(t.online?'<span class="dot on"></span>':'')+'</span>'+esc(t.title)+(t.archived?' <small>📦</small>':'')+(t.alert?' <small title="'+({login:'ログインが必要',limit:'使用量の上限',billing:'支払い・アカウント',error:'エラーで停止'}[t.alert]||'停止')+'">'+({login:'🔑',limit:'⏳',billing:'💳'}[t.alert]||'⚠')+'</small>':'')+(ttsTh.has(t.id)?' <small title="このスレッドは読み上げる">🔊</small>':'')+(t.keep?' <small>🔒</small>':'')+(t.private?' <small>🕶</small>':'')+(u?' <span class="badge">'+u+'</span>':'')+'</div>'+(t.path&&!pres?'<div class="p">'+esc(t.path.split('/').slice(-3).join('/'))+'</div>':'')+'<div class="s">'+esc(t.host&&!pres?t.host+' · ':'')+esc(last?(plain(pm(last.text))||(last.meta&&last.meta.attach?'📄 '+(last.meta.name||'ファイル'):'📷 画像')).slice(0,60):'')+'</div></div>'}).join('');
+ $('#icons').classList.toggle('pri',sel==='__icons');$('#yomi').classList.toggle('pri',sel==='__yomi');const tr=threads.find(x=>x.id===sel&&x.room);
+ $('#f').hidden=sel==='__wait'||sel==='__icons'||sel==='__yomi'||sel==='__anchors'||sel==='__roomedit'||(sel==='__bc'&&!!bcEdit);$('#attl').style.display=sel==='__bc'||tr?'none':'';
  // 定型文ボタン: スレッドを開いているときだけ出す
  const qh=quick.map((q,i)=>'<button data-q="'+i+'">'+esc(q)+'</button>').join('')+'<button data-qedit="1" title="定型文を編集">✏</button>';
  $('#qk').hidden=sel.startsWith('__')||!threads.some(x=>x.id===sel);if($('#qk').dataset.h!==qh){$('#qk').innerHTML=qh;$('#qk').dataset.h=qh}
- const t=threads.find(x=>x.id===sel);$('#title').textContent=sel==='__wait'?'待ち':sel==='__todo'?'自分のタスク':sel==='__icons'?'ユーザーアイコン':sel==='__anchors'?'アンカー':sel==='__bc'?'一斉送信':sel==='__roomedit'?(roomEdit.id?'部屋の参加者':'部屋を作る'):t?t.title+(t.online?'（接続中）':''):'${esc(APP_NAME)}';
- $('#exp').hidden=$('#arch').hidden=$('#priv').hidden=$('#keep').hidden=$('#nobk').hidden=$('#del').hidden=!t;if(t){$('#nobk').textContent=t.noBackup?'🚫':'🗄';$('#nobk').title=t.noBackup?'添付をバックアップしていません（押すとバックアップする）':'添付をバックアップしています（押すとしない）';$('#nobk').classList.toggle('pri',!!t.noBackup);$('#priv').textContent=t.private?'🕶':'👁';$('#priv').classList.toggle('pri',!!t.private);$('#arch').textContent=t.archived?'📤':'📦';$('#arch').title=t.archived?'アーカイブから戻す':'アーカイブ';$('#keep').textContent=t.keep?'🔒':'🔓';$('#keep').classList.toggle('pri',!!t.keep);$('#del').disabled=!!t.keep;$('#del').style.opacity=t.keep?.35:1}
+ const t=threads.find(x=>x.id===sel);$('#title').textContent=sel==='__wait'?'待ち':sel==='__todo'?'自分のタスク':sel==='__icons'?'ユーザーアイコン':sel==='__yomi'?'読み上げの設定':sel==='__anchors'?'アンカー':sel==='__bc'?'一斉送信':sel==='__roomedit'?(roomEdit.id?'部屋の参加者':'部屋を作る'):t?t.title+(t.online?'（接続中）':''):'${esc(APP_NAME)}';
+ $('#exp').hidden=$('#arch').hidden=$('#priv').hidden=$('#keep').hidden=$('#nobk').hidden=$('#ttst').hidden=$('#del').hidden=!t;if(t){const on=ttsTh.has(t.id);$('#ttst').textContent=on?'🗣':'🤐';$('#ttst').classList.toggle('pri',on);$('#ttst').title=on?'このスレッドは、開いていなくても新しい返事を読み上げます（押すとやめる）':'このスレッドを、開いていなくても読み上げる（この端末だけ）';$('#nobk').textContent=t.noBackup?'🚫':'🗄';$('#nobk').title=t.noBackup?'添付をバックアップしていません（押すとバックアップする）':'添付をバックアップしています（押すとしない）';$('#nobk').classList.toggle('pri',!!t.noBackup);$('#priv').textContent=t.private?'🕶':'👁';$('#priv').classList.toggle('pri',!!t.private);$('#arch').textContent=t.archived?'📤':'📦';$('#arch').title=t.archived?'アーカイブから戻す':'アーカイブ';$('#keep').textContent=t.keep?'🔒':'🔓';$('#keep').classList.toggle('pri',!!t.keep);$('#del').disabled=!!t.keep;$('#del').style.opacity=t.keep?.35:1}
  $('#redit').hidden=!tr;if(tr)$('#priv').hidden=true;
  $('#txt').placeholder=sel==='__todo'?'タスクを追加 (Ctrl+Enter)':sel==='__bc'?'選んだグループの接続中のセッションに送る (Ctrl+Enter)':tr?'部屋の参加者全員に送る (Ctrl+Enter)':'このスレッドのセッションに送る (Ctrl+Enter)';
  // 表示内容が変わっていなければ投稿欄は描き直さない (画像の再読み込みで画面が動くのを防ぐ)
- const ml=msgs[sel]||[],key=(pres?'P|'+JSON.stringify(presAv)+'|':'')+sel+'|'+JSON.stringify(avatars)+'|'+(sel==='__todo'?JSON.stringify(todos)+JSON.stringify(threads.map(x=>x.title))+[...tOpen].join(',')+'|'+[...tNote].join(','):sel==='__icons'?[...tAdd].join(',')+'|'+machines.join(',')+'|'+libFor+'|'+avatarLib.join(','):sel==='__wait'?JSON.stringify(waits)+'|'+Math.floor(Date.now()/60000)+'|'+threads.map(x=>x.title).join(','):sel==='__anchors'?JSON.stringify(anchors):sel==='__bc'?(bcEdit?'edit':seq)+'|'+bcGroup+'|'+JSON.stringify(groups)+broadcasts.length+threads.map(x=>x.id+x.online).join(','):sel==='__roomedit'?JSON.stringify(roomEdit):(tr?JSON.stringify(tr.room)+roomMem(tr).map(x=>x.id+x.online).join(','):'')+(ml.length?ml[ml.length-1].seq:0)+'|'+ml.length+'|'+[...exp].join(',')+'|'+anchors.filter(a=>a.thread===sel).map(a=>a.seq).join(',')+'|'+waits.filter(w=>w.thread===sel).map(w=>w.seq).join(','));
+ const ml=msgs[sel]||[],key=(pres?'P|'+JSON.stringify(presAv)+'|':'')+sel+'|'+JSON.stringify(avatars)+'|'+(sel==='__yomi'?JSON.stringify(ttsCfg):sel==='__todo'?JSON.stringify(todos)+JSON.stringify(threads.map(x=>x.title))+[...tOpen].join(',')+'|'+[...tNote].join(','):sel==='__icons'?[...tAdd].join(',')+'|'+machines.join(',')+'|'+libFor+'|'+avatarLib.join(','):sel==='__wait'?JSON.stringify(waits)+'|'+Math.floor(Date.now()/60000)+'|'+threads.map(x=>x.title).join(','):sel==='__anchors'?JSON.stringify(anchors):sel==='__bc'?(bcEdit?'edit':seq)+'|'+bcGroup+'|'+JSON.stringify(groups)+broadcasts.length+threads.map(x=>x.id+x.online).join(','):sel==='__roomedit'?JSON.stringify(roomEdit):(tr?JSON.stringify(tr.room)+roomMem(tr).map(x=>x.id+x.online).join(','):'')+(ml.length?ml[ml.length-1].seq:0)+'|'+ml.length+'|'+[...exp].join(',')+'|'+anchors.filter(a=>a.thread===sel).map(a=>a.seq).join(',')+'|'+waits.filter(w=>w.thread===sel).map(w=>w.seq).join(','));
  if(key===mainKey){if(scroll&&sel!=='__icons'&&sel!=='__anchors')stickBottom();return}
  mainKey=key;
  if(sel==='__bc'){renderBc(scroll);return}
@@ -1223,6 +1287,7 @@ function render(scroll){
    return '<div class="an" data-jump="'+a.id+'"><div class="at"><span>🔖 '+esc(a.title)+'</span><button data-anren="'+a.id+'" title="名前を変える">✏</button><button data-andel="'+a.id+'" title="アンカーを消す">🗑</button></div>'+
     '<div class="ah">'+esc(th?th.title:a.threadTitle)+' · '+fmt(a.ts)+(th?'':'（スレッドは消えています）')+'</div><div class="ax">'+esc(plain(pm(a.excerpt)))+'</div></div>'}).join('');
   if(scroll)$('#msgs').scrollTop=0;return}
+ if(sel==='__yomi'){renderYomi(scroll);return}
  if(sel==='__icons'){$('#msgs').innerHTML='<div class="empty" style="padding:6px 0 10px;text-align:left">'+(pres?'🎭 プレゼンモード中です。ここで選ぶのは、プレゼンモードのときに出すアイコンです（標準アイコンから選べます。選ばなければ頭文字の丸）。':'投稿の横に出るアイコンです。画像は正方形に切り抜いて小さくしてから保存します。')+'</div>'+
   icRows(['__user'].concat(machines))+'<h4 style="margin:18px 0 4px;color:var(--sub);font-size:13px">スレッドごとのアイコン（設定するとマシンのアイコンより優先）</h4>'+icRows(tkeys())+
   '<div class="ic"><select id="tadd" style="font:inherit;padding:6px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);max-width:100%"><option value="">＋ スレッドを選んで追加…</option>'+threads.filter(t=>!t.archived&&!tkeys().includes('t:'+t.id)).sort((a,b)=>a.title.localeCompare(b.title)).map(t=>'<option value="'+esc(t.id)+'">'+esc(t.title)+'</option>').join('')+'</select></div>';if(scroll)$('#msgs').scrollTop=0;return}
@@ -1329,6 +1394,104 @@ $('#qk').onclick=async e=>{const b=e.target.closest('button');if(!b)return;
  b.disabled=true;try{await send(q)}finally{b.disabled=false}};
 $('#exp').onclick=()=>{if(threads.some(x=>x.id===sel))location.href='/api/threads/'+encodeURIComponent(sel)+'/export'};
 $('#pres').onclick=()=>{pres=!pres;try{pres?localStorage.setItem('pres','1'):localStorage.removeItem('pres')}catch(e){}mainKey='';render()};
+// 読み上げ (この端末だけ。localStorage に覚える): オンのあいだ、開いているスレッドの Claude の新しい返事を読む。
+// サーバーの PC の VOICEVOX で作った音声を流し、エンジンが動いていなければブラウザの声で読む
+// 読み方 (サーバーに保存。全端末共通): 置き換え → カッコ → 大文字の略語 の順に直す
+let ttsCfg={paren:'drop',abc:true,words:[]},ttsOnce=false;
+const ABC={A:'エー',B:'ビー',C:'シー',D:'ディー',E:'イー',F:'エフ',G:'ジー',H:'エイチ',I:'アイ',J:'ジェー',K:'ケー',L:'エル',M:'エム',N:'エヌ',O:'オー',P:'ピー',Q:'キュー',R:'アール',S:'エス',T:'ティー',U:'ユー',V:'ブイ',W:'ダブリュー',X:'エックス',Y:'ワイ',Z:'ゼット'};
+function yomi(s,cfg){cfg=cfg||ttsCfg;
+ for(const w of (cfg.words||[]).slice().sort((a,b)=>b.from.length-a.from.length))s=s.split(w.from).join(w.to);
+ // 数字と日本語のあいだの空白を詰める (「15 時」だと「とき」、「37 分」だと「ぶん」と読まれるため)。「15:37」は「15時37分」にする
+ s=s.replace(/(?<![\\d:])(\\d{1,2}):(\\d{2})(?![\\d:])/g,(m,h,mi)=>Number(h)<=24&&Number(mi)<60?h+'時'+(mi==='00'?'':Number(mi)+'分'):m)
+  .replace(/(\\d)[ \\u3000]+(?=[^\\x00-\\x7F])/g,'$1').replace(/([^\\x00-\\x7F])[ \\u3000]+(?=\\d)/g,'$1');
+ if(cfg.paren==='drop'){for(let i=0;i<3;i++)s=s.replace(/（[^（）]*）|\\([^()]*\\)|「[^「」]*」|【[^【】]*】|『[^『』]*』|\\[[^\\[\\]]*\\]/g,'')}
+ else if(cfg.paren==='strip')s=s.replace(/[（）()「」【】『』\\[\\]]/g,'、');
+ if(cfg.abc)s=s.replace(/(?<![A-Za-z])[A-Z]{1,6}(?![A-Za-z])/g,m=>[...m].map(c=>ABC[c]).join(''));
+ // 日本語の前後の空白は全部詰める (空白があると VOICEVOX が区切って読み、音が途切れる)。英単語どうしのあいだの空白は残す
+ s=s.replace(/[ \\t\\u00a0\\u2000-\\u200b\\u3000]+(?=[^\\x00-\\x7F])/g,'').replace(/([^\\x00-\\x7F])[ \\t\\u00a0\\u2000-\\u200b\\u3000]+/g,'$1');
+ return s}
+function renderYomi(scroll){const c=ttsCfg,row='display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0',inp='font:inherit;padding:6px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)';
+ $('#msgs').innerHTML='<div class="empty" style="padding:6px 0 10px;text-align:left">読み上げ（🔊・🗣）の読み方です。全部の端末で共通です。▶ で試しに読めます。</div>'+
+  '<div style="'+row+'"><b>カッコ （ ）「 」【 】『 』</b><select id="yparen" style="'+inp+'">'+[['drop','中身ごと読まない'],['strip','記号だけ外して中身は読む'],['keep','そのまま']].map(o=>'<option value="'+o[0]+'"'+(c.paren===o[0]?' selected':'')+'>'+o[1]+'</option>').join('')+'</select></div>'+
+  '<div style="'+row+'"><label><input type="checkbox" id="yabc"'+(c.abc?' checked':'')+'> 大文字の英字の略語をつなげて読む（AE → エーイー、PC → ピーシー）</label></div>'+
+  '<h4 style="margin:18px 0 4px;color:var(--sub);font-size:13px">読み方の置き換え（書き方 → 読み）</h4>'+
+  (c.words.length?'':'<div class="empty" style="text-align:left">まだありません</div>')+
+  c.words.map((w,i)=>'<div style="'+row+'"><b>'+esc(w.from)+'</b> → '+esc(w.to)+'<button data-ytest="'+i+'" title="試しに読む">▶</button><button data-ydel="'+i+'" title="消す">🗑</button></div>').join('')+
+  '<div style="'+row+'"><input id="yfrom" placeholder="書き方（例: Iさん）" style="'+inp+';width:9em"> → <input id="yto" placeholder="読み（例: あいさん）" style="'+inp+';width:9em"><button id="ytry" title="試しに読む">▶</button><button id="yadd" class="pri">追加</button></div>'+
+  '<h4 style="margin:18px 0 4px;color:var(--sub);font-size:13px">試しに読む</h4><div style="'+row+'"><input id="ysample" placeholder="文を入れて ▶" style="'+inp+';flex:1;min-width:12em"><button id="ysay">▶</button></div>';
+ const ySave=async p=>{try{ttsCfg=(await api('/api/tts/config',{method:'POST',body:JSON.stringify(Object.assign({},ttsCfg,p))})).ttsCfg;mainKey='';render()}catch(err){alert('保存できませんでした: '+err.message)}};
+ $('#yparen').onchange=e=>ySave({paren:e.target.value});$('#yabc').onchange=e=>ySave({abc:e.target.checked});
+ $('#yadd').onclick=()=>{const f=$('#yfrom').value.trim(),t=$('#yto').value.trim();if(!f||!t)return;ySave({words:c.words.filter(w=>w.from!==f).concat([{from:f,to:t}])})};
+ $('#ytry').onclick=()=>{const f=$('#yfrom').value.trim(),t=$('#yto').value.trim();if(!f)return;ttsSay(yomi(f,Object.assign({},c,{words:c.words.concat(t?[{from:f,to:t}]:[])})))};
+ $('#ysay').onclick=()=>{const t=$('#ysample').value.trim();if(t)ttsSay(ttsText(t))};
+ for(const b of $('#msgs').querySelectorAll('[data-ydel]'))b.onclick=()=>ySave({words:c.words.filter((_,i)=>i!==Number(b.dataset.ydel))});
+ for(const b of $('#msgs').querySelectorAll('[data-ytest]'))b.onclick=()=>ttsSay(yomi(c.words[Number(b.dataset.ytest)].from));
+ renderAcc();if(scroll)$('#msgs').scrollTop=0}
+// アクセント (VOICEVOX のユーザー辞書): 読みを拍に分けて並べ、音が下がる直前の拍を押して決める (0 = 平板: 下がらない)
+let yDict=null,yEd={uuid:'',surface:'',pron:'',acc:0};
+const kata=s=>String(s||'').replace(/[ぁ-ゖ]/g,c=>String.fromCharCode(c.charCodeAt(0)+0x60)).replace(/\\s/g,'');
+const morae=s=>kata(s).match(/.[ァィゥェォャュョヮ]?/g)||[];
+const hiMora=(i,a)=>a===0?i>1:a===1?i===1:(i>1&&i<=a);
+function accView(p,a){return morae(p).map((m,k)=>'<span style="display:inline-block;padding:0 1px;'+(hiMora(k+1,a)?'border-top:2px solid var(--acc)':'border-bottom:2px solid var(--line)')+'">'+esc(m)+'</span>').join('')}
+async function loadDict(){try{yDict=await api('/api/tts/dict')}catch(e){yDict={ok:false}}if(sel==='__yomi'){mainKey='';render()}}
+function renderAcc(){const box=document.createElement('div'),row='display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0',inp='font:inherit;padding:6px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)';
+ if(yDict===null){loadDict()}
+ box.innerHTML='<h4 style="margin:22px 0 4px;color:var(--sub);font-size:13px">アクセント（イントネーション）</h4><div class="empty" style="padding:0 0 6px;text-align:left">言葉と読み（カタカナかひらがな）を入れて、音が下がる直前の文字を押します。下がらない言葉は「平板」。線が上の文字が高く読まれます。VOICEVOX の声だけに効きます（上の置き換えのあとの文字で探すので、置き換えた言葉は置き換え後の書き方で登録します）。</div>'+
+  (yDict===null?'<div class="empty" style="text-align:left">読み込み中…</div>':!yDict.ok?'<div class="empty" style="text-align:left">VOICEVOX につながりません</div>':
+   (yDict.words.length?'':'<div class="empty" style="text-align:left">まだありません</div>')+yDict.words.map(w=>'<div style="'+row+'"><b>'+esc(w.surface)+'</b> '+accView(w.pronunciation,w.accent_type)+'<button data-aed="'+esc(w.uuid)+'" title="直す">✏</button><button data-asay="'+esc(w.uuid)+'" title="試しに読む">▶</button><button data-adel="'+esc(w.uuid)+'" title="消す">🗑</button></div>').join('')+
+   '<div style="'+row+'"><input id="asurf" placeholder="言葉（例: 掲示板）" style="'+inp+';width:9em" value="'+esc(yEd.surface)+'"><input id="apron" placeholder="読み（例: けいじばん）" style="'+inp+';width:10em" value="'+esc(yEd.pron)+'"></div>'+
+   '<div style="'+row+'" id="amora"></div><div style="'+row+'"><button id="asave" class="pri">'+(yEd.uuid?'直して試す ▶':'登録して試す ▶')+'</button>'+(yEd.uuid||yEd.surface?'<button id="anew">新しく</button>':'')+'</div>');
+ $('#msgs').appendChild(box);if(!yDict||!yDict.ok)return;
+ const draw=()=>{const ms=morae(yEd.pron),n=ms.length;if(yEd.acc>n)yEd.acc=0;$('#amora').innerHTML=n?'<button data-acc="0"'+(yEd.acc===0?' class="pri"':'')+'>平板</button>'+ms.map((m,k)=>'<button data-acc="'+(k+1)+'" title="ここで下がる" style="min-width:2.2em;'+(hiMora(k+1,yEd.acc)?'transform:translateY(-6px)':'')+(yEd.acc===k+1?';outline:2px solid var(--acc)':'')+'">'+esc(m)+'</button>').join(''):''
+  for(const b of $('#amora').querySelectorAll('[data-acc]'))b.onclick=()=>{yEd.acc=Number(b.dataset.acc);draw()}};
+ draw();$('#apron').oninput=e=>{yEd.pron=e.target.value;draw()};$('#asurf').oninput=e=>{yEd.surface=e.target.value};
+ $('#asave').onclick=async()=>{const s=yEd.surface.trim(),p=kata(yEd.pron);if(!s||!p)return alert('言葉と読みを入れてください');
+  try{const r=await fetch('/api/tts/dict',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({uuid:yEd.uuid,surface:s,pronunciation:p,accent_type:yEd.acc})});if(!r.ok)throw new Error((await r.text()).slice(0,200))}catch(err){return alert('登録できませんでした（読みはカタカナかひらがなだけにしてください）: '+err.message)}
+  yEd={uuid:'',surface:'',pron:'',acc:0};await loadDict();ttsSay(s)};
+ const an=$('#anew');if(an)an.onclick=()=>{yEd={uuid:'',surface:'',pron:'',acc:0};mainKey='';render()};
+ for(const b of box.querySelectorAll('[data-aed]'))b.onclick=()=>{const w=yDict.words.find(x=>x.uuid===b.dataset.aed);yEd={uuid:w.uuid,surface:w.surface,pron:w.pronunciation,acc:w.accent_type};mainKey='';render()};
+ for(const b of box.querySelectorAll('[data-asay]'))b.onclick=()=>{const w=yDict.words.find(x=>x.uuid===b.dataset.asay);ttsSay(w.surface)};
+ for(const b of box.querySelectorAll('[data-adel]'))b.onclick=async()=>{try{await api('/api/tts/dict/delete',{method:'POST',body:JSON.stringify({uuid:b.dataset.adel})})}catch(err){alert('消せませんでした: '+err.message)}await loadDict()}}
+// 設定画面の ▶: 読み上げがオフでも 1 回だけ読む
+async function ttsSay(t){if(!t)return;ttsStop();if(ttsVV===null)await ttsCheck();ttsOnce=true;ttsQ.push(t);ttsRun()}
+// ttsTh: 開いていなくても読み上げるスレッド (スレッドの見出しの 🤐/🗣 で切り替え。この端末だけ)
+let ttsTh=new Set(JSON.parse(localStorage.getItem('ttsTh')||'[]'));
+let tts=!!localStorage.getItem('tts'),ttsVV=null,ttsQ=[],ttsBusy=false,ttsGen=0;const ttsAudio=new Audio();
+const ttsSp=()=>Number(localStorage.getItem('ttsSp')||8),ttsSpd=()=>Number(localStorage.getItem('ttsSpd')||1.4);
+async function ttsCheck(){try{const r=await api('/api/tts/speakers');ttsVV=r.ok?r.speakers:null}catch(e){ttsVV=null}
+ const v=$('#ttsv');v.hidden=!(ttsAny()&&ttsVV);if(ttsVV){v.innerHTML=ttsVV.map(s=>'<option value="'+s.id+'">VOICEVOX:'+esc(s.name)+(s.style==='ノーマル'?'':'（'+esc(s.style)+'）')+'</option>').join('');v.value=String(ttsSp())}}
+const ttsAny=()=>tts||ttsTh.size>0;
+function showTts(){const b=$('#tts');b.textContent=tts?'🔊':'🔈';b.classList.toggle('pri',tts);$('#ttsv').hidden=!(ttsAny()&&ttsVV);const s=$('#ttss');s.hidden=!ttsAny();s.value=String(ttsSpd())}
+// 読む文: コードブロック・URL・Markdown の記号を外し、長いものは 400 文字ほどで切る
+function ttsText(s){s=String(s||'').replace(/\\x60\\x60\\x60[\\s\\S]*?(\\x60\\x60\\x60|$)/g,'。コードは省略します。').replace(/\\x60/g,'').replace(/https?:\\/\\/\\S+/g,'リンク').replace(/\\[(添付[^\\]]*)\\]/g,'')
+ .replace(/^\\s*#+\\s*/gm,'').replace(/\\*\\*|__|~~/g,'').replace(/^\\s*([-*・]|\\d+\\.)\\s+/gm,'').replace(/^\\s*>\\s?/gm,'').replace(/\\|/g,'、').replace(/[┌┐└┘├┤─│]+/g,'').trim();
+ s=yomi(s).trim();
+ if(s.length>400){const c=s.slice(0,400),i=Math.max(c.lastIndexOf('。'),c.lastIndexOf('\\n'));s=(i>150?c.slice(0,i+1):c)+' 以下、省略します。'}return s}
+// 文ごとに分けて、前の文を再生しているあいだに次の文の音声を作る (読み始めが速くなる)
+function ttsSplit(t){const out=[];let cur='';for(const p of t.split(/(?<=[。！？!?\\n])/)){if(cur&&(cur+p).length>120){out.push(cur);cur=''}cur+=p}if(cur.trim())out.push(cur);return out.map(x=>x.trim()).filter(Boolean)}
+async function vvSynth(t){const r=await fetch('/api/tts',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:t,speaker:ttsSp(),speed:ttsSpd()})});if(!r.ok)throw new Error(r.status);return URL.createObjectURL(await r.blob())}
+function playUrl(u){return new Promise((ok,ng)=>{ttsAudio.onended=ok;ttsAudio.onerror=ng;ttsAudio.src=u;ttsAudio.play().catch(ng)}).finally(()=>URL.revokeObjectURL(u))}
+function wsSay(t){return new Promise(ok=>{if(!window.speechSynthesis)return ok();const u=new SpeechSynthesisUtterance(t);u.lang='ja-JP';u.rate=ttsSpd();u.onend=u.onerror=()=>ok();speechSynthesis.speak(u)})}
+async function ttsRun(){if(ttsBusy)return;ttsBusy=true;const g=ttsGen;
+ try{while((ttsAny()||ttsOnce)&&g===ttsGen&&ttsQ.length){const parts=ttsSplit(ttsQ.shift());let i=0;
+  if(ttsVV){try{let next=vvSynth(parts[0]);for(;i<parts.length&&g===ttsGen;i++){const u=await next;next=i+1<parts.length?vvSynth(parts[i+1]):null;if(next)next.catch(()=>{});await playUrl(u)}}catch(e){}}
+  for(;i<parts.length&&g===ttsGen;i++)await wsSay(parts[i])}}
+ finally{ttsBusy=false;if((ttsAny()||ttsOnce)&&g!==ttsGen&&ttsQ.length)ttsRun();else if(!ttsQ.length)ttsOnce=false}}
+function ttsStop(){ttsGen++;ttsQ=[];try{speechSynthesis.cancel()}catch(e){}ttsAudio.pause();if(ttsAudio.onended)ttsAudio.onended()}
+// 定期取得で届いた新しい書き込みのうち、開いているスレッドの Claude の返事 (進捗・実行許可は読まない)
+let ttsFrom=Infinity;
+// 読むのは「🔊 がオンで、開いているスレッド」と「🗣 にしたスレッド」。開いていないスレッドは、スレッド名を先に言う
+function ttsFeed(ms){if(!ttsAny())return;for(const m of ms)if(m.seq>ttsFrom&&m.author==='claude'&&m.kind!=='status'&&m.kind!=='permission'){const open=m.thread===sel&&!$('#wrap').classList.contains('open');
+  if(!(tts&&open)&&!ttsTh.has(m.thread))continue;const t=ttsText(m.text);if(!t)continue;const th=threads.find(x=>x.id===m.thread);ttsQ.push(open||!th?t:yomi(th.title).trim()+'から。'+t)}
+ if(ttsQ.length)ttsRun()}
+$('#tts').onclick=()=>{tts=!tts;try{tts?localStorage.setItem('tts','1'):localStorage.removeItem('tts')}catch(e){}
+ if(tts){try{speechSynthesis.speak(new SpeechSynthesisUtterance(''))}catch(e){}ttsAudio.play().catch(()=>{});ttsCheck().then(()=>{showTts();ttsQ.push(ttsVV?'読み上げをオンにしました。':'読み上げをオンにしました。ブラウザの声で読みます。');ttsRun()})}else ttsStop();showTts()};
+$('#ttsv').onchange=e=>{try{localStorage.setItem('ttsSp',e.target.value)}catch(err){}ttsStop();ttsQ.push('この声で読みます。');ttsRun()};
+$('#ttss').onchange=e=>{try{localStorage.setItem('ttsSpd',e.target.value)}catch(err){}ttsStop();ttsQ.push('この速さで読みます。');ttsRun()};
+$('#ttst').onclick=()=>{if(!sel)return;const on=!ttsTh.has(sel);on?ttsTh.add(sel):ttsTh.delete(sel);try{localStorage.setItem('ttsTh',JSON.stringify([...ttsTh]))}catch(e){}
+ if(on){try{speechSynthesis.speak(new SpeechSynthesisUtterance(''))}catch(e){}ttsAudio.play().catch(()=>{});ttsCheck().then(()=>{showTts();ttsQ.push('このスレッドを読み上げます。');ttsRun()})}else if(!ttsAny())ttsStop();showTts();render()};
+showTts();if(ttsAny())ttsCheck().then(showTts);
+$('#yomi').onclick=()=>{sel='__yomi';localStorage.setItem('sel',sel);$('#wrap').classList.remove('open');render(true)};
 $('#icons').onclick=()=>{sel='__icons';localStorage.setItem('sel',sel);$('#wrap').classList.remove('open');render(true)};
 // アイコンの画像: 真ん中を正方形に切り抜いて 256px の PNG にしてから送る (スマホの大きな写真もそのまま選べるように)
 async function shrinkAvatar(file){try{const img=await createImageBitmap(file),r=Math.min(img.width,img.height),c=document.createElement('canvas');c.width=c.height=256;
@@ -1441,7 +1604,7 @@ $('#pv').onclick=()=>{$('#pv').hidden=true;$('#pv img').removeAttribute('src')};
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#pv').hidden)$('#pv').onclick()});
 function clearPend(){for(const p of pend)if(p.url)URL.revokeObjectURL(p.url);pend=[];showPend()}
 $('#pend').onclick=e=>{if(e.target.tagName==='IMG'){$('#pv img').src=e.target.src;$('#pv').hidden=false;return}const i=e.target.dataset.unpend;if(i===undefined)return;const p=pend.splice(Number(i),1)[0];if(p&&p.url)URL.revokeObjectURL(p.url);showPend()};
-function upload(files){files=[...files];if(!files.length||sel==='__wait'||sel==='__icons'||sel==='__anchors'||sel==='__bc')return;
+function upload(files){files=[...files];if(!files.length||sel==='__wait'||sel==='__icons'||sel==='__yomi'||sel==='__anchors'||sel==='__bc')return;
  if(sel==='__todo'){alert('ファイルはスレッドに送れます（タスクには添付できません）');return}
  if(files.some(f=>f.size>50*1048576)){alert('50MB より大きいファイルは送れません');return}
  for(const f of files)pend.push({f,url:f.type.startsWith('image')?URL.createObjectURL(f):''});showPend();$('#txt').focus()}

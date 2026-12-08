@@ -15,6 +15,7 @@ export type Config = {
   autoArchiveDays?: number // この日数動きのないスレッドを自動でアーカイブ (既定 3、0 で無効)
   autoDeleteDays?: number  // アーカイブのままこの日数たったスレッドを自動で削除 (既定 30、0 で無効)
   backupDir?: string       // 自動バックアップ (1日1回の zip) の置き場所 (既定は止めてある)
+  voicevox?: string        // 読み上げに使う VOICEVOX エンジンの URL (既定 http://127.0.0.1:50021)
   backupKeepDays?: number  // バックアップを残す日数 (既定 30、0 で消さない)
   userToken?: string // 画面 (スマホ・ブラウザ) 用。全スレッドを読み書きでき、コマンドを送れる
   // マシンごとの token・そのマシンの PC 名 (古い版の移行用。普通は空)・外部からの中継通知を許すか (普通は使わない)・グループ
