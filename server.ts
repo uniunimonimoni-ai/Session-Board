@@ -2,7 +2,7 @@
 // 掲示板サーバー本体。データは data/board.json (書き込み以外) と data/threads/<スレッドID>.json (スレッドごとの書き込み) に保存する
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { loadConfig } from './lib'
+import { configPath, loadConfig } from './lib'
 
 const DATA_DIR = join(import.meta.dir, 'data')
 // エラーの記録: 画面なしで動かすので、落ちた理由を data/server.log に残す (1MB を超えたら .old に回す)
@@ -45,15 +45,17 @@ type Author = 'user' | 'claude' | 'hook' | 'system'
 type Kind = 'chat' | 'status' | 'permission' | 'notice' | 'relay' | 'dm'
 // machine: 投稿したマシン (マシンの token で書かれたとき。画面のアイコンと名前に使う)
 type Msg = { seq: number; thread: string; author: Author; kind: Kind; text: string; ts: number; meta?: Record<string, string>; machine?: string }
-type Thread = { id: string; title: string; path?: string; host?: string; created: number; updated: number; lastSeen?: number; archived?: boolean; archivedAt?: number; keep?: boolean; noBackup?: boolean; alert?: string; alertSeq?: number; private?: boolean; machine?: string; room?: { members: string[] } }
+type Thread = { id: string; title: string; path?: string; host?: string; created: number; updated: number; lastSeen?: number; archived?: boolean; archivedAt?: number; keep?: boolean; noBackup?: boolean; alert?: string; alertSeq?: number; private?: boolean; machine?: string; profile?: string; speak?: boolean; room?: { members: string[] } }
 // parent: 親タスクの id (子タスクは 1 段だけ)。notes: 進捗メモ (by は 'user' かマシン名)
 type TodoNote = { ts: number; text: string; by: string }
 type Todo = { id: number; text: string; done: boolean; thread?: string; created: number; doneAt?: number; parent?: number; notes?: TodoNote[] }
 // アンカー: 投稿 (seq) への目印。元の投稿が消えても分かるよう、スレッド名と本文の抜粋も持つ
 type Anchor = { id: number; seq: number; thread: string; threadTitle: string; title: string; excerpt: string; ts: number; created: number }
 // avatars: ユーザーアイコン。キーはマシン名、あなたは '__user'。値は data/avatars/ の画像のファイル名
-type State = { seq: number; todoSeq: number; threads: Record<string, Thread>; messages: Msg[]; todos: Todo[]; avatars: Record<string, string>; presAvatars: Record<string, string>; anchors: Anchor[]; anchorSeq: number; quick: string[]; groups: Group[]; broadcasts: Broadcast[]; bcSeq: number; waitDone: number[]; waitAdd: number[]; ttsCfg: TtsCfg }
+type State = { seq: number; todoSeq: number; threads: Record<string, Thread>; messages: Msg[]; todos: Todo[]; avatars: Record<string, string>; presAvatars: Record<string, string>; anchors: Anchor[]; anchorSeq: number; quick: string[]; groups: Group[]; broadcasts: Broadcast[]; bcSeq: number; waitDone: number[]; waitAdd: number[]; ttsCfg: TtsCfg; profiles: Profile[] }
 // 読み上げの設定 (画面の「おしゃべりの設定」): カッコの扱いと、読み方の置き換え (全端末共通)
+// 会話プロファイル: セッションの話し方 (rules: 1 行に 1 つの指示) と、読み上げの声 (VOICEVOX の話者 id)・速さ。null はいつもの設定
+type Profile = { id: string; name: string; rules: string; voice: number | null; speed: number | null }
 type TtsCfg = { paren: 'drop' | 'strip' | 'keep'; abc: boolean; words: { from: string; to: string }[] }
 // 一斉送信のグループ (画面で作る)。members は 'm:<マシン名>' か 't:<スレッドID>'
 type Group = { id: string; name: string; members: string[] }
@@ -63,7 +65,7 @@ type Broadcast = { id: number; ts: number; group: string; groupName: string; tex
 
 let state: State = { seq: 0, todoSeq: 0, threads: {}, messages: [], todos: [], avatars: {}, presAvatars: {}, anchors: [], anchorSeq: 0,
   quick: ['お願いします', 'OKです', 'ちょっと待って', '進めて', 'ありがとう'], groups: [], broadcasts: [], bcSeq: 0, waitDone: [], waitAdd: [],
-  ttsCfg: { paren: 'drop', abc: true, words: [{ from: 'Claude', to: 'クロード' }, { from: 'VOICEVOX', to: 'ボイスボックス' }, { from: 'iPhone', to: 'アイフォン' }] } }
+  ttsCfg: { paren: 'drop', abc: true, words: [{ from: 'Claude', to: 'クロード' }, { from: 'VOICEVOX', to: 'ボイスボックス' }, { from: 'iPhone', to: 'アイフォン' }] }, profiles: [] }
 // 書き込みが変わったスレッド (保存のとき、そのスレッドのファイルだけ書き直す) と、ファイルを消すスレッド
 const dirtyThreads = new Set<string>()
 const goneThreads = new Set<string>()
@@ -330,6 +332,21 @@ type Who = { role: 'user' } | { role: 'legacy' } | { role: 'machine'; name: stri
 const USER_TOKEN = cfg.userToken || (cfg.machines ? '' : cfg.token) // 分離前の設定なら、今の token を画面用として扱う
 const LEGACY_TOKEN = cfg.userToken || cfg.machines ? (cfg.legacyToken ?? '') : ''
 const MACHINES = cfg.machines ?? {}
+// config.json の machines が書き換わったら (once.ts --new-machine など)、再起動しなくても読み直す
+let cfgSeen = 0, cfgMtime = (() => { try { return statSync(configPath()).mtimeMs } catch { return 0 } })()
+function reloadMachines() {
+  if (Date.now() - cfgSeen < 2000) return
+  cfgSeen = Date.now()
+  try {
+    const t = statSync(configPath()).mtimeMs
+    if (t === cfgMtime) return
+    cfgMtime = t
+    const m = loadConfig().machines ?? {}
+    for (const k of Object.keys(MACHINES)) if (!m[k]) delete MACHINES[k]
+    Object.assign(MACHINES, m)
+    log(`[config] machines を読み直しました: ${Object.keys(MACHINES).join(',')}`)
+  } catch (e) { log(`[config] 読み直しに失敗: ${errText(e)}`) }
+}
 const SHARED = new Set(cfg.sharedThreads ?? [])
 function tokenOf(req: Request) {
   const h = req.headers.get('x-board-token')
@@ -397,6 +414,13 @@ function canAccess(w: Who, t: Thread | undefined, id?: string) {
 
 // マシン間の伝言: 同じグループのマシン同士だけ (既定 home)
 const groupOf = (name: string) => MACHINES[name]?.group ?? 'home'
+// プロファイルの指示の文。セッションには「あなた」の書き込みとして届く
+const profileText = (pf: Profile) => `会話プロファイル「${pf.name}」\n` + pf.rules.split('\n').map(x => x.trim()).filter(Boolean).map(x => '- ' + x.replace(/^[-・*]\s*/, '')).join('\n')
+function profileMsg(pf: Profile | null, updated = false) {
+  if (!pf) return '🎭 会話プロファイルを外しました。これまでのプロファイルの話し方の指示はやめて、ふだんの話し方に戻してください。返事は短くて大丈夫です。'
+  return `🎭 会話プロファイル「${pf.name}」${updated ? 'の中身を変えました' : 'を付けました'}。これからの返事（掲示板・ターミナルとも）は、次の話し方でお願いします。` +
+    `作業の正確さや安全のルールはそのままです。前のプロファイルの指示があれば、こちらに置き換えてください。返事は短くて大丈夫です。\n` + profileText(pf)
+}
 const isOnline = (t: Thread) => !!t.lastSeen && Date.now() - t.lastSeen < ONLINE_MS
 // 伝言を送れる相手 (接続中・プライベートでない・同じグループのマシンのセッション)
 function dmTargets(from: string) {
@@ -462,6 +486,7 @@ Bun.serve({
   port: PORT,
   hostname: HOST,
   async fetch(req) {
+    reloadMachines()
     const url = new URL(req.url)
     const p = url.pathname
 
@@ -492,6 +517,16 @@ Bun.serve({
         'content-type': 'application/octet-stream', 'cache-control': 'no-store',
         'content-disposition': 'attachment; filename="config.json"',
       } })
+    }
+    // インストーラー: irm "<url>/install.ps1?once=コード" | iex 。once なしは今の config.json の token で更新だけ。
+    // スクリプト自体に秘密は無い (once はここでは使わず、スクリプトが /config で使う)
+    if (req.method === 'GET' && p === '/install.ps1') {
+      const once = (url.searchParams.get('once') ?? '').replace(/[^A-Za-z0-9_-]/g, '')
+      const base = `${url.protocol}//${req.headers.get('host') ?? url.host}`
+      const f = Bun.file(join(import.meta.dir, 'install.ps1'))
+      if (!(await f.exists())) return text('not found', 404)
+      const body = (await f.text()).replace(/^\uFEFF/, '').replaceAll('__BASE__', base).replaceAll('__ONCE__', once)
+      return new Response(body, { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } })
     }
     if (req.method === 'POST' && p === '/login') {
       const form = await req.formData().catch(() => null)
@@ -566,11 +601,12 @@ Bun.serve({
     }
 
     // 最新の claude-board.js を配る (マシンの token か画面の token で)。各マシンはこれで差し替えて更新する
-    if (req.method === 'GET' && p === '/dist/claude-board.js') {
+    if (req.method === 'GET' && (p === '/dist/claude-board.js' || p === '/dist/bun.exe')) {
       if (!w || w.role === 'legacy') return text('unauthorized', 401)
-      const file = Bun.file(join(import.meta.dir, 'dist', 'claude-board.js'))
+      const name = p.slice('/dist/'.length)
+      const file = Bun.file(join(import.meta.dir, 'dist', name))
       if (!(await file.exists())) return text('not found', 404)
-      return new Response(file, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'content-disposition': 'attachment; filename="claude-board.js"' } })
+      return new Response(file, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'content-disposition': `attachment; filename="${name}"` } })
     }
 
     if (!p.startsWith('/api/')) return text('not found', 404)
@@ -665,12 +701,71 @@ Bun.serve({
       return json({ seq: state.seq, role: w.role, threads: threadsView(w), todos: state.todos, messages: msgs, commands: isUser ? commandsView() : [],
         avatars: state.avatars, machines: isUser ? Object.keys(MACHINES) : [], anchors: isUser ? state.anchors : [], quick: isUser ? state.quick : [], avatarLib: isUser ? avatarLib() : [], presAvatars: isUser ? state.presAvatars : {},
         groups: isUser ? state.groups : [], mgroups: isUser ? Object.fromEntries(Object.keys(MACHINES).map(n => [n, groupOf(n)])) : {},
-        broadcasts: isUser ? state.broadcasts : [], waits: isUser ? waitsView() : [], ttsCfg: isUser ? state.ttsCfg : null })
+        broadcasts: isUser ? state.broadcasts : [], waits: isUser ? waitsView() : [], ttsCfg: isUser ? state.ttsCfg : null, profiles: isUser ? state.profiles : [] })
     }
 
     // 読み上げ (画面からだけ): このサーバーの PC の VOICEVOX エンジンに音声を作らせて返す。
     // GET /api/tts/speakers → { ok, speakers:[{id,name,style}] } (エンジンが動いていなければ ok:false で、画面はブラウザの声を使う)
     // POST /api/tts { text, speaker } → audio/wav
+    // 会話プロファイル (画面からだけ作る): 口調・性格の指示と、読み上げの声・速さ。スレッド (セッション) に割り当てる。
+    // 割り当て・中身の変更・外したときは、そのスレッドに「あなた」の書き込みとして指示を書く (Channel がセッションに届ける)
+    if (req.method === 'POST' && p === '/api/profiles/save') {
+      if (!isUser) return forbidden()
+      const b = body as any
+      const name = String(b.name ?? '').trim().slice(0, 40)
+      if (!name) return json({ error: 'name required' }, 400)
+      const rules = String(b.rules ?? '').replace(/\r/g, '').trim().slice(0, 4000)
+      const voice = Number.isInteger(b.voice) ? b.voice as number : null
+      const speed = typeof b.speed === 'number' && b.speed >= 0.5 && b.speed <= 3 ? b.speed : null
+      let pf = state.profiles.find(x => x.id === b.id)
+      const changed = !!pf && (pf.rules !== rules || pf.name !== name)
+      if (pf) Object.assign(pf, { name, rules, voice, speed })
+      else { pf = { id: 'pf' + Date.now().toString(36), name, rules, voice, speed }; state.profiles.push(pf) }
+      if (changed) for (const t of Object.values(state.threads)) if (t.profile === pf.id && !t.archived) addMessage(t.id, 'user', 'chat', profileMsg(pf, true))
+      save()
+      return json({ profiles: state.profiles, id: pf.id })
+    }
+    if (req.method === 'POST' && p === '/api/profiles/delete') {
+      if (!isUser) return forbidden()
+      state.profiles = state.profiles.filter(x => x.id !== body.id)
+      for (const t of Object.values(state.threads)) if (t.profile && t.profile === body.id) { delete t.profile; if (!t.archived) addMessage(t.id, 'user', 'chat', profileMsg(null)) }
+      save()
+      return json({ profiles: state.profiles })
+    }
+    // 読み上げ (画面からだけ): このセッションの返事を読み上げるか。サーバーに持つので、どの端末でも同じ (音を出すかは端末の 🔊)
+    const spm = p.match(/^\/api\/threads\/([^/]+)\/speak$/)
+    if (spm && req.method === 'POST') {
+      if (!isUser) return forbidden()
+      const t = state.threads[decodeURIComponent(spm[1])]
+      if (!t) return json({ error: 'not found' }, 404)
+      if (body.speak) t.speak = true; else delete t.speak
+      save()
+      return json(t)
+    }
+    const pfm = p.match(/^\/api\/threads\/([^/]+)\/profile$/)
+    if (pfm) {
+      const id = decodeURIComponent(pfm[1])
+      const t = state.threads[id]
+      if (!t) return json({ error: 'not found' }, 404)
+      // セッション (そのスレッドのマシン) は起動時に自分のプロファイルを読む
+      if (req.method === 'GET') {
+        if (!canAccess(w, t, id)) return forbidden()
+        const pf = state.profiles.find(x => x.id === t.profile)
+        return json({ profile: pf ?? null, text: pf ? profileText(pf) : '' })
+      }
+      if (req.method === 'POST') {
+        if (!isUser) return forbidden()
+        if (t.room) return json({ error: 'room' }, 400)
+        const pf = body.profile ? state.profiles.find(x => x.id === body.profile) : undefined
+        if (body.profile && !pf) return json({ error: 'unknown profile' }, 404)
+        const same = (t.profile ?? '') === (pf?.id ?? '')
+        if (same && !(body.resend && pf)) return json(t)
+        if (pf) { t.profile = pf.id; t.speak = true } else delete t.profile // 付けたら読み上げもオンにする (🗣 で止められる)
+        addMessage(id, 'user', 'chat', profileMsg(pf ?? null))
+        save()
+        return json(t)
+      }
+    }
     if (req.method === 'POST' && p === '/api/tts/config') {
       if (!isUser) return forbidden()
       const b = body as Partial<TtsCfg>
@@ -1166,12 +1261,12 @@ textarea{flex:1;font:inherit;padding:8px;border-radius:8px;border:1px solid var(
 #hm{display:contents}#more{display:none}header{position:relative}#ttsv,#ttss{font-size:12px;max-width:200px;padding:4px}
 @media (max-width:720px){#more{display:inline-block;font-weight:700}#hm{display:none}header.menu #hm{display:flex;flex-direction:column;gap:4px;position:absolute;right:8px;top:100%;margin-top:4px;padding:6px;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.18);z-index:5;min-width:190px}
 header.menu #hm button{text-align:left;padding:8px 10px}header.menu #hm button::after{content:attr(data-lb);margin-left:10px}
-body:has(.wrap.open) #priv,body:has(.wrap:not(.open)) #icons,body:has(.wrap:not(.open)) #yomi,body:has(.wrap:not(.open)) #archl,body:has(.wrap.open) #exp,body:has(.wrap.open) #arch,body:has(.wrap.open) #keep,body:has(.wrap.open) #nobk,body:has(.wrap.open) #ttst,body:has(.wrap.open) #del{display:none}
+body:has(.wrap.open) #priv,body:has(.wrap:not(.open)) #icons,body:has(.wrap:not(.open)) #yomi,body:has(.wrap:not(.open)) #archl,body:has(.wrap.open) #exp,body:has(.wrap.open) #arch,body:has(.wrap.open) #keep,body:has(.wrap.open) #nobk,body:has(.wrap.open) #ttst,body:has(.wrap.open) #profsel,body:has(.wrap.open) #del{display:none}
 header button{padding:6px 8px}.wrap{grid-template-columns:1fr}.wrap.open #main{display:none}.wrap:not(.open) #list{display:none}}
 </style></head><body>
 <header><button id="back" title="一覧">☰</button><h1 id="title">${esc(APP_NAME)}</h1>
-<button id="more" title="メニュー">⋯</button><div id="hm"><button id="archl" data-lb="アーカイブも表示" title="アーカイブしたスレッドも一覧に出す">🗃</button><button id="pres" data-lb="プレゼンモード" title="プレゼンモード（アイコンを標準に戻し、PC 名・作業フォルダ・パスを隠す。この端末だけ）">🎭</button><button id="icons" data-lb="アイコン設定" title="ユーザーアイコンの設定">⚙</button><button id="yomi" data-lb="読み上げの設定" title="読み上げの設定（カッコの扱い・読み方の置き換え）">📖</button><button id="tts" data-lb="読み上げ" title="読み上げ（オンのあいだ、開いているスレッドの Claude の新しい返事を声で読む。この端末だけ）">🔈</button><select id="ttsv" hidden title="読み上げの声（VOICEVOX）"></select><select id="ttss" hidden title="読み上げの速さ"><option value="0.8">速さ 0.8</option><option value="0.9">速さ 0.9</option><option value="1">速さ 1.0</option><option value="1.1">速さ 1.1</option><option value="1.2">速さ 1.2</option><option value="1.3">速さ 1.3</option><option value="1.4">速さ 1.4</option><option value="1.5">速さ 1.5</option><option value="1.6">速さ 1.6</option><option value="1.7">速さ 1.7</option><option value="1.8">速さ 1.8</option><option value="1.9">速さ 1.9</option><option value="2">速さ 2.0</option></select>
-<button id="exp" data-lb="書き出し" hidden title="このスレッドを書き出す（Markdown でダウンロード）">💾</button><button id="arch" data-lb="アーカイブ" hidden>📦</button><button id="priv" data-lb="プライベート" hidden title="プライベートの切り替え（画面と、このスレッドの PC だけが読める）">👁</button><button id="keep" data-lb="削除禁止" hidden title="削除禁止（永久保存）の切り替え">🔓</button><button id="nobk" data-lb="添付のバックアップ" hidden title="添付のバックアップの切り替え">🗄</button><button id="redit" data-lb="部屋の参加者" hidden title="部屋の参加者を変える">👥</button><button id="ttst" data-lb="このスレッドを読み上げる" hidden>🤐</button><button id="del" data-lb="削除" hidden title="このスレッドを削除">🗑</button></div></header>
+<button id="more" title="メニュー">⋯</button><div id="hm"><button id="archl" data-lb="アーカイブも表示" title="アーカイブしたスレッドも一覧に出す">🗃</button><button id="pres" data-lb="プレゼンモード" title="プレゼンモード（アイコンを標準に戻し、PC 名・作業フォルダ・パスを隠す。この端末だけ）">🎭</button><button id="icons" data-lb="アイコン設定" title="ユーザーアイコンの設定">⚙</button><button id="yomi" data-lb="読み上げの設定" title="読み上げの設定（カッコの扱い・読み方の置き換え）">📖</button><button id="tts" data-lb="この端末で音を出す" title="この端末で音を出す（オンのあいだ、🗣 にしたセッションの返事を、この端末で読み上げる）">🔈</button><select id="ttsv" hidden title="読み上げの声（VOICEVOX）"></select><select id="ttss" hidden title="読み上げの速さ"><option value="0.8">速さ 0.8</option><option value="0.9">速さ 0.9</option><option value="1">速さ 1.0</option><option value="1.1">速さ 1.1</option><option value="1.2">速さ 1.2</option><option value="1.3">速さ 1.3</option><option value="1.4">速さ 1.4</option><option value="1.5">速さ 1.5</option><option value="1.6">速さ 1.6</option><option value="1.7">速さ 1.7</option><option value="1.8">速さ 1.8</option><option value="1.9">速さ 1.9</option><option value="2">速さ 2.0</option></select>
+<button id="exp" data-lb="書き出し" hidden title="このスレッドを書き出す（Markdown でダウンロード）">💾</button><button id="arch" data-lb="アーカイブ" hidden>📦</button><button id="priv" data-lb="プライベート" hidden title="プライベートの切り替え（画面と、このスレッドの PC だけが読める）">👁</button><button id="keep" data-lb="削除禁止" hidden title="削除禁止（永久保存）の切り替え">🔓</button><button id="nobk" data-lb="添付のバックアップ" hidden title="添付のバックアップの切り替え">🗄</button><button id="redit" data-lb="部屋の参加者" hidden title="部屋の参加者を変える">👥</button><button id="ttst" data-lb="このスレッドを読み上げる" hidden>🤐</button><select id="profsel" hidden></select><button id="del" data-lb="削除" hidden title="このスレッドを削除">🗑</button></div></header>
 <div class="wrap" id="wrap"><div id="list"></div><div id="main"><div id="msgs"></div>
 <div id="cmds" hidden></div><div id="qt" hidden></div><div id="qk" hidden></div><div id="pend" hidden></div><div id="pv" hidden title="クリックか Esc で閉じる"><img alt=""></div><form id="f"><label class="att" id="attl" title="画像・ファイルを添付">📎<input type="file" id="file" multiple hidden></label><textarea id="txt" placeholder="このスレッドのセッションに送る (Ctrl+Enter)"></textarea><button class="pri">送信</button></form></div></div>
 <script>
@@ -1224,7 +1319,7 @@ function avName(m,k){if(m.meta&&m.meta.room_from)return nm(k)+(m.meta.room_from_
 async function api(p,o={}){const r=await fetch(p,{...o,headers:{'content-type':'application/json'}});if(!r.ok)throw new Error(r.status);return r.json()}
 // 定期取得と送信後の取得が重なると同じ書き込みを2回足してしまうので、取得は1本ずつにし、seq で重複も除く
 let pq=Promise.resolve(),busy=0;function poll(){busy++;return pq=pq.then(poll1).finally(()=>busy--)}
-async function poll1(){try{const s=await api('/api/state?after='+seq);if(s.seq<seq)return;seq=s.seq;threads=s.threads;todos=s.todos;cmds=s.commands||[];avatars=s.avatars||{};presAv=s.presAvatars||{};machines=s.machines||[];anchors=s.anchors||[];quick=s.quick||[];avatarLib=s.avatarLib||[];groups=s.groups||[];mgroups=s.mgroups||{};broadcasts=s.broadcasts||[];waits=s.waits||[];if(s.ttsCfg)ttsCfg=s.ttsCfg;showCmds();
+async function poll1(){try{const s=await api('/api/state?after='+seq);if(s.seq<seq)return;seq=s.seq;threads=s.threads;todos=s.todos;cmds=s.commands||[];avatars=s.avatars||{};presAv=s.presAvatars||{};machines=s.machines||[];anchors=s.anchors||[];quick=s.quick||[];avatarLib=s.avatarLib||[];groups=s.groups||[];mgroups=s.mgroups||{};broadcasts=s.broadcasts||[];waits=s.waits||[];if(s.ttsCfg)ttsCfg=s.ttsCfg;if(s.profiles)profiles=s.profiles;showCmds();
  // 消されたスレッドの書き込みは手元からも消す (同じ ID で作り直されたときは、作り直す前の分を落とす)
  const live={};for(const t of threads)live[t.id]=t.created;
  for(const id in msgs){if(!(id in live))delete msgs[id];else msgs[id]=msgs[id].filter(m=>m.ts>=live[id])}
@@ -1261,14 +1356,14 @@ function render(scroll){
  '<div class="th '+(sel==='__bc'?'sel':'')+'" data-id="__bc"><div class="t">📣 一斉送信</div><div class="s">グループのセッションにまとめて送る</div></div>'+
  '<div class="th '+(sel==='__roomedit'&&!roomEdit.id?'sel':'')+'" data-id="__roomnew"><div class="t">💬 部屋を作る</div><div class="s">選んだセッションだけのチャット部屋（自宅と会社もまたげる）</div></div>'+
  list.map(t=>{const last=(msgs[t.id]||[]).slice(-1)[0],u=t.id===sel?0:unread(t.id);
-  return '<div class="th '+(t.id===sel?'sel':'')+(t.archived?' arch':'')+'" data-id="'+esc(t.id)+'"><div class="t"><span class="avw'+(t.online?'':' off')+'">'+av(t.room?tk(t.id,'__room'):tk(t.id,t.owner||'__system'),'sm')+(t.online?'<span class="dot on"></span>':'')+'</span>'+esc(t.title)+(t.archived?' <small>📦</small>':'')+(t.alert?' <small title="'+({login:'ログインが必要',limit:'使用量の上限',billing:'支払い・アカウント',error:'エラーで停止'}[t.alert]||'停止')+'">'+({login:'🔑',limit:'⏳',billing:'💳'}[t.alert]||'⚠')+'</small>':'')+(ttsTh.has(t.id)?' <small title="このスレッドは読み上げる">🔊</small>':'')+(t.keep?' <small>🔒</small>':'')+(t.private?' <small>🕶</small>':'')+(u?' <span class="badge">'+u+'</span>':'')+'</div>'+(t.path&&!pres?'<div class="p">'+esc(t.path.split('/').slice(-3).join('/'))+'</div>':'')+'<div class="s">'+esc(t.host&&!pres?t.host+' · ':'')+esc(last?(plain(pm(last.text))||(last.meta&&last.meta.attach?'📄 '+(last.meta.name||'ファイル'):'📷 画像')).slice(0,60):'')+'</div></div>'}).join('');
+  return '<div class="th '+(t.id===sel?'sel':'')+(t.archived?' arch':'')+'" data-id="'+esc(t.id)+'"><div class="t"><span class="avw'+(t.online?'':' off')+'">'+av(t.room?tk(t.id,'__room'):tk(t.id,t.owner||'__system'),'sm')+(t.online?'<span class="dot on"></span>':'')+'</span>'+esc(t.title)+(t.archived?' <small>📦</small>':'')+(t.alert?' <small title="'+({login:'ログインが必要',limit:'使用量の上限',billing:'支払い・アカウント',error:'エラーで停止'}[t.alert]||'停止')+'">'+({login:'🔑',limit:'⏳',billing:'💳'}[t.alert]||'⚠')+'</small>':'')+(t.speak?' <small title="このセッションは読み上げる">🔊</small>':'')+(t.keep?' <small>🔒</small>':'')+(t.private?' <small>🕶</small>':'')+(u?' <span class="badge">'+u+'</span>':'')+'</div>'+(t.path&&!pres?'<div class="p">'+esc(t.path.split('/').slice(-3).join('/'))+'</div>':'')+'<div class="s">'+esc(t.host&&!pres?t.host+' · ':'')+esc(last?(plain(pm(last.text))||(last.meta&&last.meta.attach?'📄 '+(last.meta.name||'ファイル'):'📷 画像')).slice(0,60):'')+'</div></div>'}).join('');
  $('#icons').classList.toggle('pri',sel==='__icons');$('#yomi').classList.toggle('pri',sel==='__yomi');const tr=threads.find(x=>x.id===sel&&x.room);
  $('#f').hidden=sel==='__wait'||sel==='__icons'||sel==='__yomi'||sel==='__anchors'||sel==='__roomedit'||(sel==='__bc'&&!!bcEdit);$('#attl').style.display=sel==='__bc'||tr?'none':'';
  // 定型文ボタン: スレッドを開いているときだけ出す
  const qh=quick.map((q,i)=>'<button data-q="'+i+'">'+esc(q)+'</button>').join('')+'<button data-qedit="1" title="定型文を編集">✏</button>';
  $('#qk').hidden=sel.startsWith('__')||!threads.some(x=>x.id===sel);if($('#qk').dataset.h!==qh){$('#qk').innerHTML=qh;$('#qk').dataset.h=qh}
  const t=threads.find(x=>x.id===sel);$('#title').textContent=sel==='__wait'?'待ち':sel==='__todo'?'自分のタスク':sel==='__icons'?'ユーザーアイコン':sel==='__yomi'?'読み上げの設定':sel==='__anchors'?'アンカー':sel==='__bc'?'一斉送信':sel==='__roomedit'?(roomEdit.id?'部屋の参加者':'部屋を作る'):t?t.title+(t.online?'（接続中）':''):'${esc(APP_NAME)}';
- $('#exp').hidden=$('#arch').hidden=$('#priv').hidden=$('#keep').hidden=$('#nobk').hidden=$('#ttst').hidden=$('#del').hidden=!t;if(t){const on=ttsTh.has(t.id);$('#ttst').textContent=on?'🗣':'🤐';$('#ttst').classList.toggle('pri',on);$('#ttst').title=on?'このスレッドは、開いていなくても新しい返事を読み上げます（押すとやめる）':'このスレッドを、開いていなくても読み上げる（この端末だけ）';$('#nobk').textContent=t.noBackup?'🚫':'🗄';$('#nobk').title=t.noBackup?'添付をバックアップしていません（押すとバックアップする）':'添付をバックアップしています（押すとしない）';$('#nobk').classList.toggle('pri',!!t.noBackup);$('#priv').textContent=t.private?'🕶':'👁';$('#priv').classList.toggle('pri',!!t.private);$('#arch').textContent=t.archived?'📤':'📦';$('#arch').title=t.archived?'アーカイブから戻す':'アーカイブ';$('#keep').textContent=t.keep?'🔒':'🔓';$('#keep').classList.toggle('pri',!!t.keep);$('#del').disabled=!!t.keep;$('#del').style.opacity=t.keep?.35:1}
+ $('#exp').hidden=$('#arch').hidden=$('#priv').hidden=$('#keep').hidden=$('#nobk').hidden=$('#ttst').hidden=$('#del').hidden=!t;if(t){const on=!!t.speak;$('#ttst').textContent=on?'🗣':'🤐';$('#ttst').classList.toggle('pri',on);$('#ttst').title=on?'このセッションの返事を読み上げます（どの端末でも共通。音が出るのは 🔊 の端末だけ。押すとやめる）':'このセッションの返事を読み上げる（どの端末でも共通）';$('#nobk').textContent=t.noBackup?'🚫':'🗄';$('#nobk').title=t.noBackup?'添付をバックアップしていません（押すとバックアップする）':'添付をバックアップしています（押すとしない）';$('#nobk').classList.toggle('pri',!!t.noBackup);$('#priv').textContent=t.private?'🕶':'👁';$('#priv').classList.toggle('pri',!!t.private);$('#arch').textContent=t.archived?'📤':'📦';$('#arch').title=t.archived?'アーカイブから戻す':'アーカイブ';$('#keep').textContent=t.keep?'🔒':'🔓';$('#keep').classList.toggle('pri',!!t.keep);$('#del').disabled=!!t.keep;$('#del').style.opacity=t.keep?.35:1}profSel(t);
  $('#redit').hidden=!tr;if(tr)$('#priv').hidden=true;
  $('#txt').placeholder=sel==='__todo'?'タスクを追加 (Ctrl+Enter)':sel==='__bc'?'選んだグループの接続中のセッションに送る (Ctrl+Enter)':tr?'部屋の参加者全員に送る (Ctrl+Enter)':'このスレッドのセッションに送る (Ctrl+Enter)';
  // 表示内容が変わっていなければ投稿欄は描き直さない (画像の再読み込みで画面が動くのを防ぐ)
@@ -1397,7 +1492,7 @@ $('#pres').onclick=()=>{pres=!pres;try{pres?localStorage.setItem('pres','1'):loc
 // 読み上げ (この端末だけ。localStorage に覚える): オンのあいだ、開いているスレッドの Claude の新しい返事を読む。
 // サーバーの PC の VOICEVOX で作った音声を流し、エンジンが動いていなければブラウザの声で読む
 // 読み方 (サーバーに保存。全端末共通): 置き換え → カッコ → 大文字の略語 の順に直す
-let ttsCfg={paren:'drop',abc:true,words:[]},ttsOnce=false;
+let ttsCfg={paren:'drop',abc:true,words:[]},ttsOnce=false,profiles=[];
 const ABC={A:'エー',B:'ビー',C:'シー',D:'ディー',E:'イー',F:'エフ',G:'ジー',H:'エイチ',I:'アイ',J:'ジェー',K:'ケー',L:'エル',M:'エム',N:'エヌ',O:'オー',P:'ピー',Q:'キュー',R:'アール',S:'エス',T:'ティー',U:'ユー',V:'ブイ',W:'ダブリュー',X:'エックス',Y:'ワイ',Z:'ゼット'};
 function yomi(s,cfg){cfg=cfg||ttsCfg;
  for(const w of (cfg.words||[]).slice().sort((a,b)=>b.from.length-a.from.length))s=s.split(w.from).join(w.to);
@@ -1426,7 +1521,7 @@ function renderYomi(scroll){const c=ttsCfg,row='display:flex;gap:6px;align-items
  $('#ysay').onclick=()=>{const t=$('#ysample').value.trim();if(t)ttsSay(ttsText(t))};
  for(const b of $('#msgs').querySelectorAll('[data-ydel]'))b.onclick=()=>ySave({words:c.words.filter((_,i)=>i!==Number(b.dataset.ydel))});
  for(const b of $('#msgs').querySelectorAll('[data-ytest]'))b.onclick=()=>ttsSay(yomi(c.words[Number(b.dataset.ytest)].from));
- renderAcc();if(scroll)$('#msgs').scrollTop=0}
+ renderAcc();renderProf();if(scroll)$('#msgs').scrollTop=0}
 // アクセント (VOICEVOX のユーザー辞書): 読みを拍に分けて並べ、音が下がる直前の拍を押して決める (0 = 平板: 下がらない)
 let yDict=null,yEd={uuid:'',surface:'',pron:'',acc:0};
 const kata=s=>String(s||'').replace(/[ぁ-ゖ]/g,c=>String.fromCharCode(c.charCodeAt(0)+0x60)).replace(/\\s/g,'');
@@ -1454,13 +1549,44 @@ function renderAcc(){const box=document.createElement('div'),row='display:flex;g
  for(const b of box.querySelectorAll('[data-adel]'))b.onclick=async()=>{try{await api('/api/tts/dict/delete',{method:'POST',body:JSON.stringify({uuid:b.dataset.adel})})}catch(err){alert('消せませんでした: '+err.message)}await loadDict()}}
 // 設定画面の ▶: 読み上げがオフでも 1 回だけ読む
 async function ttsSay(t){if(!t)return;ttsStop();if(ttsVV===null)await ttsCheck();ttsOnce=true;ttsQ.push(t);ttsRun()}
-// ttsTh: 開いていなくても読み上げるスレッド (スレッドの見出しの 🤐/🗣 で切り替え。この端末だけ)
-let ttsTh=new Set(JSON.parse(localStorage.getItem('ttsTh')||'[]'));
+// 会話プロファイル: スレッドの 🎭 で選ぶ。中身は 📖 の画面で作る (話し方の指示・声・速さ)
+function profSel(t){const s=$('#profsel');s.hidden=!t||!!t.room||!profiles.length;if(s.hidden)return;
+ const cur=t.profile&&profiles.find(x=>x.id===t.profile)?t.profile:'';
+ const h='<option value="">🎭 プロファイルなし</option>'+profiles.map(x=>'<option value="'+esc(x.id)+'">🎭 '+esc(x.name)+'</option>').join('')+(cur?'<option value="__resend">↻ もう一度届ける</option>':'');
+ if(s.dataset.h!==h){s.innerHTML=h;s.dataset.h=h}s.value=cur;s.classList.toggle('pri',!!cur);s.title=cur?'会話プロファイル（このセッションの話し方と声）':'このセッションに会話プロファイル（話し方と声）を付ける'}
+$('#profsel').onchange=async e=>{const v=e.target.value,t=threads.find(x=>x.id===sel);if(!t)return;
+ try{const r=await api('/api/threads/'+encodeURIComponent(t.id)+'/profile',{method:'POST',body:JSON.stringify(v==='__resend'?{profile:t.profile||'',resend:true}:{profile:v})});t.profile=r.profile;mainKey='';render()}catch(err){alert('切り替えられませんでした: '+err.message);profSel(t)}};
+let pfNew=false,pfChecked=false;
+function renderProf(){const box=document.createElement('div'),row='display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0',inp='font:inherit;padding:6px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)';
+ if(ttsVV===null&&!pfChecked){pfChecked=true;ttsCheck().then(()=>{mainKey='';render()})}
+ const spd=[0.8,0.9,1,1.1,1.2,1.3,1.4,1.5,1.6,1.7,1.8,1.9,2];
+ const list=profiles.concat(pfNew?[{id:'',name:'',rules:'',voice:null,speed:null}]:[]);
+ const card=(x,i)=>{const used=threads.filter(t=>x.id&&t.profile===x.id&&!t.archived).map(t=>esc(t.title)).join('、');
+  return '<div data-pfi="'+i+'" style="border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:8px 0">'+
+  '<div style="'+row+'"><input data-k="name" value="'+esc(x.name)+'" placeholder="名前（例: 落ち着いた先輩）" style="'+inp+';width:12em">'+
+  '<select data-k="voice" style="'+inp+'"><option value="">声: いつもの声</option>'+(ttsVV||[]).map(s=>'<option value="'+s.id+'"'+(x.voice===s.id?' selected':'')+'>'+esc(s.name)+(s.style==='ノーマル'?'':'（'+esc(s.style)+'）')+'</option>').join('')+'</select>'+
+  '<select data-k="speed" style="'+inp+'"><option value="">速さ: いつもの速さ</option>'+spd.map(v=>'<option value="'+v+'"'+(x.speed===v?' selected':'')+'>'+v.toFixed(1)+'</option>').join('')+'</select></div>'+
+  '<textarea data-k="rules" rows="4" placeholder="話し方・性格の指示を 1 行に 1 つ（例: 敬語で話す / 結論から短く / 絵文字は使わない）" style="'+inp+';width:100%;box-sizing:border-box">'+esc(x.rules)+'</textarea>'+
+  '<div style="'+row+'"><button data-pfsave="'+i+'" class="pri">保存</button><button data-pfsay="'+i+'" title="この声と速さで試しに読む">▶</button>'+(x.id?'<button data-pfdel="'+i+'" title="消す">🗑</button>':'<button data-pfcancel="1">やめる</button>')+(used?'<small style="color:var(--sub)">使っているスレッド: '+used+'</small>':'')+'</div></div>'};
+ box.innerHTML='<h4 style="margin:22px 0 4px;color:var(--sub);font-size:13px">会話プロファイル（セッションの話し方と声）</h4><div class="empty" style="padding:0 0 6px;text-align:left">スレッドの上の 🎭 で、セッションに割り当てます。割り当てる・中身を直す・外すと、そのセッションに話し方の指示が届きます（新しく起動したセッションは、起動したときにも受け取ります）。声と速さは、そのスレッドの読み上げに使います。</div>'+
+  (list.length?'':'<div class="empty" style="text-align:left">まだありません</div>')+list.map(card).join('')+(pfNew?'':'<div style="'+row+'"><button id="pfadd">＋ プロファイルを作る</button></div>');
+ $('#msgs').appendChild(box);
+ const val=i=>{const c=box.querySelector('[data-pfi="'+i+'"]'),g=k=>c.querySelector('[data-k="'+k+'"]').value;return {id:list[i].id,name:g('name').trim(),rules:g('rules'),voice:g('voice')===''?null:Number(g('voice')),speed:g('speed')===''?null:Number(g('speed'))}};
+ const a=$('#pfadd');if(a)a.onclick=()=>{pfNew=true;mainKey='';render()};
+ for(const b of box.querySelectorAll('[data-pfcancel]'))b.onclick=()=>{pfNew=false;mainKey='';render()};
+ for(const b of box.querySelectorAll('[data-pfsave]'))b.onclick=async()=>{const v=val(Number(b.dataset.pfsave));if(!v.name)return alert('名前を入れてください');
+  try{const r=await api('/api/profiles/save',{method:'POST',body:JSON.stringify(v)});profiles=r.profiles;if(!v.id)pfNew=false;mainKey='';render()}catch(err){alert('保存できませんでした: '+err.message)}};
+ for(const b of box.querySelectorAll('[data-pfsay]'))b.onclick=()=>{const v=val(Number(b.dataset.pfsay));ttsSay({t:(v.name?yomi(v.name).trim()+'です。':'')+'この声と速さで読み上げます。',sp:v.voice,spd:v.speed})};
+ for(const b of box.querySelectorAll('[data-pfdel]'))b.onclick=async()=>{const x=list[Number(b.dataset.pfdel)];if(!confirm('「'+x.name+'」を消しますか？使っているセッションには「外しました」と届きます。'))return;
+  try{profiles=(await api('/api/profiles/delete',{method:'POST',body:JSON.stringify({id:x.id})})).profiles;mainKey='';render()}catch(err){alert('消せませんでした: '+err.message)}}}
+// 読み上げるセッションはサーバーに持つ (スレッドの speak。🤐/🗣 で切り替え)。🔊 は「この端末で音を出す」だけ。
+// 以前の端末ごとの設定 (localStorage の ttsTh) は、サーバーに移してから消す
+{const old=JSON.parse(localStorage.getItem('ttsTh')||'[]');if(old.length)setTimeout(async()=>{for(const id of old)try{await api('/api/threads/'+encodeURIComponent(id)+'/speak',{method:'POST',body:JSON.stringify({speak:true})})}catch(e){}try{localStorage.removeItem('ttsTh')}catch(e){}},3000)}
 let tts=!!localStorage.getItem('tts'),ttsVV=null,ttsQ=[],ttsBusy=false,ttsGen=0;const ttsAudio=new Audio();
 const ttsSp=()=>Number(localStorage.getItem('ttsSp')||8),ttsSpd=()=>Number(localStorage.getItem('ttsSpd')||1.4);
 async function ttsCheck(){try{const r=await api('/api/tts/speakers');ttsVV=r.ok?r.speakers:null}catch(e){ttsVV=null}
  const v=$('#ttsv');v.hidden=!(ttsAny()&&ttsVV);if(ttsVV){v.innerHTML=ttsVV.map(s=>'<option value="'+s.id+'">VOICEVOX:'+esc(s.name)+(s.style==='ノーマル'?'':'（'+esc(s.style)+'）')+'</option>').join('');v.value=String(ttsSp())}}
-const ttsAny=()=>tts||ttsTh.size>0;
+const ttsAny=()=>tts;
 function showTts(){const b=$('#tts');b.textContent=tts?'🔊':'🔈';b.classList.toggle('pri',tts);$('#ttsv').hidden=!(ttsAny()&&ttsVV);const s=$('#ttss');s.hidden=!ttsAny();s.value=String(ttsSpd())}
 // 読む文: コードブロック・URL・Markdown の記号を外し、長いものは 400 文字ほどで切る
 function ttsText(s){s=String(s||'').replace(/\\x60\\x60\\x60[\\s\\S]*?(\\x60\\x60\\x60|$)/g,'。コードは省略します。').replace(/\\x60/g,'').replace(/https?:\\/\\/\\S+/g,'リンク').replace(/\\[(添付[^\\]]*)\\]/g,'')
@@ -1469,27 +1595,31 @@ function ttsText(s){s=String(s||'').replace(/\\x60\\x60\\x60[\\s\\S]*?(\\x60\\x6
  if(s.length>400){const c=s.slice(0,400),i=Math.max(c.lastIndexOf('。'),c.lastIndexOf('\\n'));s=(i>150?c.slice(0,i+1):c)+' 以下、省略します。'}return s}
 // 文ごとに分けて、前の文を再生しているあいだに次の文の音声を作る (読み始めが速くなる)
 function ttsSplit(t){const out=[];let cur='';for(const p of t.split(/(?<=[。！？!?\\n])/)){if(cur&&(cur+p).length>120){out.push(cur);cur=''}cur+=p}if(cur.trim())out.push(cur);return out.map(x=>x.trim()).filter(Boolean)}
-async function vvSynth(t){const r=await fetch('/api/tts',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:t,speaker:ttsSp(),speed:ttsSpd()})});if(!r.ok)throw new Error(r.status);return URL.createObjectURL(await r.blob())}
+async function vvSynth(t,o){const r=await fetch('/api/tts',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:t,speaker:o&&o.sp!=null?o.sp:ttsSp(),speed:o&&o.spd?o.spd:ttsSpd()})});if(!r.ok)throw new Error(r.status);return URL.createObjectURL(await r.blob())}
 function playUrl(u){return new Promise((ok,ng)=>{ttsAudio.onended=ok;ttsAudio.onerror=ng;ttsAudio.src=u;ttsAudio.play().catch(ng)}).finally(()=>URL.revokeObjectURL(u))}
-function wsSay(t){return new Promise(ok=>{if(!window.speechSynthesis)return ok();const u=new SpeechSynthesisUtterance(t);u.lang='ja-JP';u.rate=ttsSpd();u.onend=u.onerror=()=>ok();speechSynthesis.speak(u)})}
+function wsSay(t,o){return new Promise(ok=>{if(!window.speechSynthesis)return ok();const u=new SpeechSynthesisUtterance(t);u.lang='ja-JP';u.rate=o&&o.spd?o.spd:ttsSpd();u.onend=u.onerror=()=>ok();speechSynthesis.speak(u)})}
 async function ttsRun(){if(ttsBusy)return;ttsBusy=true;const g=ttsGen;
- try{while((ttsAny()||ttsOnce)&&g===ttsGen&&ttsQ.length){const parts=ttsSplit(ttsQ.shift());let i=0;
-  if(ttsVV){try{let next=vvSynth(parts[0]);for(;i<parts.length&&g===ttsGen;i++){const u=await next;next=i+1<parts.length?vvSynth(parts[i+1]):null;if(next)next.catch(()=>{});await playUrl(u)}}catch(e){}}
-  for(;i<parts.length&&g===ttsGen;i++)await wsSay(parts[i])}}
+ try{while((ttsAny()||ttsOnce)&&g===ttsGen&&ttsQ.length){const it=ttsQ.shift(),o=typeof it==='string'?{t:it}:it,parts=ttsSplit(o.t);let i=0;
+  if(ttsVV){try{let next=vvSynth(parts[0],o);for(;i<parts.length&&g===ttsGen;i++){const u=await next;next=i+1<parts.length?vvSynth(parts[i+1],o):null;if(next)next.catch(()=>{});await playUrl(u)}}catch(e){}}
+  for(;i<parts.length&&g===ttsGen;i++)await wsSay(parts[i],o)}}
  finally{ttsBusy=false;if((ttsAny()||ttsOnce)&&g!==ttsGen&&ttsQ.length)ttsRun();else if(!ttsQ.length)ttsOnce=false}}
 function ttsStop(){ttsGen++;ttsQ=[];try{speechSynthesis.cancel()}catch(e){}ttsAudio.pause();if(ttsAudio.onended)ttsAudio.onended()}
 // 定期取得で届いた新しい書き込みのうち、開いているスレッドの Claude の返事 (進捗・実行許可は読まない)
+// 2 分より前の書き込みは読まない (スマホのブラウザを開き直したときなど、止まっていた間の分がまとめて届いても読み上げない)
 let ttsFrom=Infinity;
 // 読むのは「🔊 がオンで、開いているスレッド」と「🗣 にしたスレッド」。開いていないスレッドは、スレッド名を先に言う
-function ttsFeed(ms){if(!ttsAny())return;for(const m of ms)if(m.seq>ttsFrom&&m.author==='claude'&&m.kind!=='status'&&m.kind!=='permission'){const open=m.thread===sel&&!$('#wrap').classList.contains('open');
-  if(!(tts&&open)&&!ttsTh.has(m.thread))continue;const t=ttsText(m.text);if(!t)continue;const th=threads.find(x=>x.id===m.thread);ttsQ.push(open||!th?t:yomi(th.title).trim()+'から。'+t)}
+function ttsFeed(ms){if(!ttsAny())return;for(const m of ms)if(m.seq>ttsFrom&&!(Date.now()-m.ts>120000)&&m.author==='claude'&&m.kind!=='status'&&m.kind!=='permission'&&!(m.meta&&(m.meta.dm==='in'||m.meta.room_from))){const open=m.thread===sel&&!$('#wrap').classList.contains('open');
+  const th=threads.find(x=>x.id===m.thread);if(!th||!th.speak)continue;const t=ttsText(m.text);if(!t)continue;const pf=th&&th.profile&&profiles.find(x=>x.id===th.profile),say=open||!th?t:yomi(th.title).trim()+'から。'+t;ttsQ.push(pf?{t:say,sp:pf.voice,spd:pf.speed}:say)}
  if(ttsQ.length)ttsRun()}
 $('#tts').onclick=()=>{tts=!tts;try{tts?localStorage.setItem('tts','1'):localStorage.removeItem('tts')}catch(e){}
- if(tts){try{speechSynthesis.speak(new SpeechSynthesisUtterance(''))}catch(e){}ttsAudio.play().catch(()=>{});ttsCheck().then(()=>{showTts();ttsQ.push(ttsVV?'読み上げをオンにしました。':'読み上げをオンにしました。ブラウザの声で読みます。');ttsRun()})}else ttsStop();showTts()};
+ if(tts){try{speechSynthesis.speak(new SpeechSynthesisUtterance(''))}catch(e){}ttsAudio.play().catch(()=>{});ttsCheck().then(()=>{showTts();ttsQ.push(ttsVV?'この端末で読み上げます。':'この端末で読み上げます。ブラウザの声で読みます。');ttsRun()})}else ttsStop();showTts()};
 $('#ttsv').onchange=e=>{try{localStorage.setItem('ttsSp',e.target.value)}catch(err){}ttsStop();ttsQ.push('この声で読みます。');ttsRun()};
 $('#ttss').onchange=e=>{try{localStorage.setItem('ttsSpd',e.target.value)}catch(err){}ttsStop();ttsQ.push('この速さで読みます。');ttsRun()};
-$('#ttst').onclick=()=>{if(!sel)return;const on=!ttsTh.has(sel);on?ttsTh.add(sel):ttsTh.delete(sel);try{localStorage.setItem('ttsTh',JSON.stringify([...ttsTh]))}catch(e){}
- if(on){try{speechSynthesis.speak(new SpeechSynthesisUtterance(''))}catch(e){}ttsAudio.play().catch(()=>{});ttsCheck().then(()=>{showTts();ttsQ.push('このスレッドを読み上げます。');ttsRun()})}else if(!ttsAny())ttsStop();showTts();render()};
+$('#ttst').onclick=async()=>{const t=threads.find(x=>x.id===sel);if(!t)return;const on=!t.speak;
+ try{const r=await api('/api/threads/'+encodeURIComponent(t.id)+'/speak',{method:'POST',body:JSON.stringify({speak:on})});t.speak=r.speak}catch(err){return alert('切り替えられませんでした: '+err.message)}
+ if(on){if(!tts){tts=true;try{localStorage.setItem('tts','1')}catch(e){}}try{speechSynthesis.speak(new SpeechSynthesisUtterance(''))}catch(e){}ttsAudio.play().catch(()=>{});
+  ttsCheck().then(()=>{showTts();const pf=t.profile&&profiles.find(x=>x.id===t.profile),w='このセッションを読み上げます。';ttsQ.push(pf?{t:w,sp:pf.voice,spd:pf.speed}:w);ttsRun()})}
+ showTts();mainKey='';render()};
 showTts();if(ttsAny())ttsCheck().then(showTts);
 $('#yomi').onclick=()=>{sel='__yomi';localStorage.setItem('sel',sel);$('#wrap').classList.remove('open');render(true)};
 $('#icons').onclick=()=>{sel='__icons';localStorage.setItem('sel',sel);$('#wrap').classList.remove('open');render(true)};

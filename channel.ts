@@ -182,6 +182,22 @@ export async function runChannel(opts: { receiveByDefault?: boolean } = {}) {
     })
   }
 
+  // 会話プロファイル (掲示板でこのスレッドに付けた話し方): 起動時に読んで、指示に足す。途中の変更は「🎭」の書き込みで届く
+  let profile = ''
+  if (receiving) {
+    try {
+      const r: any = await Promise.race([
+        api(cfg, `/api/threads/${encodeURIComponent(thread.id)}/profile`),
+        Bun.sleep(3000).then(() => null),
+      ])
+      if (r?.text) profile = String(r.text)
+    } catch {}
+  }
+  const profileNote = profile
+    ? '\n\nThe user chose a conversation profile for this session on the board. Follow it for your tone and personality in all replies ' +
+      '(board and terminal). It does not override accuracy, safety or permission rules. A later board message starting with "🎭" replaces or removes it.\n' + profile
+    : ''
+
   const mcp = new Server(
     { name: 'board', version: '0.2.0' },
     {
@@ -190,7 +206,7 @@ export async function runChannel(opts: { receiveByDefault?: boolean } = {}) {
         tools: {},
       },
       instructions: receiving
-        ? INSTRUCTIONS(thread.title)
+        ? INSTRUCTIONS(thread.title) + profileNote
         : `This session can post to thread "${thread.title}" on the user's board with reply / post_status, ` +
           'but it was not started with cb, so it does NOT receive board messages. Talk to the user in this chat as usual. ' +
           'Do not post customer information or tokens to the board. Write board text in short Japanese. ' +

@@ -114,6 +114,20 @@ Start-ScheduledTask -TaskName 'session-board'   # また動かすとき
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
+### いちばん簡単な方法（インストーラー）
+
+```powershell
+# サーバーの PC で: PC を config.json の machines に足して token を作り、つなぐ PC で打つ 1 行を出す（サーバーの再起動は不要）
+bun once.ts --new-machine LAB              # グループを分けるときは --group office
+# つなぐ PC の PowerShell で（15 分以内に 1 回だけ）
+irm "http://<サーバー>:8787/install.ps1?once=..." | iex
+```
+
+この 1 行で、`config.json` の受け取り、`bun.exe`（無いときだけ）と最新の `claude-board.js` をサーバーから取得、下の setup と同じ設定（MCP・hooks・`cb`）、`cb` を PATH に通す、作業フォルダ `Documents\ClaudeWS\<名前>` の作成までやります。先に Claude Code を入れておいてください。
+すでに入っている PC を最新にするときは `irm "http://<サーバー>:8787/install.ps1" | iex`（once なし。今の config.json の token を使う）。サーバーは `config.json` の `machines` の変更を数秒で読み直します。
+
+### 手で入れる方法
+
 token はファイルで配らず、1 回だけ使えるリンクで渡します（既定 15 分。`bun once.ts --machine LAB 60` で 60 分）。
 
 ```powershell
